@@ -29,7 +29,12 @@ image = (
         "uv sync --frozen --extra gpu --extra viz --extra cloud --no-dev",
         "uv run --no-sync python scripts/prepare_assets.py",
     )
-    .env({"PYTHONPATH": "/app/src", "MUJOCO_GL": "egl"})
+    .env(
+        {
+            "PYTHONPATH": "/app/src:/app/outputs/repositories/mjlab_research/src:/app/.venv/lib/python3.13/site-packages",
+            "MUJOCO_GL": "egl",
+        }
+    )
 )
 
 

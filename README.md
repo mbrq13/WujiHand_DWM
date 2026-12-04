@@ -45,21 +45,14 @@ To set your own initial pose, run `uv run python scripts/pose_editor.py` and cli
 
 ## Cloud
 
-The Modal image installs Python 3.13, uv, pinned upstream sources, MJLab Research, MuJoCo Warp, and this package. Remote training selects batched MJLab MuJoCo Warp physics and places actor, critic, and world model on the GPU. Replay storage remains on CPU; physical observations and sampled batches cross the device boundary. The batched environment and training loop passed CPU tests, but CUDA and the Modal image remain untested. GPU throughput claims and large experiments are therefore premature. No cloud job has been launched.
+The Modal image installs Python 3.13, uv, pinned upstream sources, MJLab Research, MuJoCo Warp, and this package. Remote training selects batched MJLab MuJoCo Warp physics and places actor, critic, and world model on the GPU. Replay storage remains on CPU; physical observations and sampled batches cross the device boundary. A bounded L4 probe completed 2,048 physical and 6,656 imagined transitions with the new stance. Its actor still fell and moved backward, so longer GPU runs and locomotion claims remain premature. `forward_dwm_probe` caps the training loop at 10 minutes and 2,048 physical transitions.
 
 ```bash
 uv sync --frozen --extra cloud
-uv run modal token new
-uv run modal run cloud/modal_app.py::validate_dependencies
-uv run modal run cloud/modal_app.py::smoke_test --steps 20
-uv run modal run cloud/modal_app.py::benchmark --num-envs 2 --steps 100
-uv run modal run --detach cloud/modal_app.py::train --config smoke --seed 42 --gpu L4
-uv run modal run cloud/modal_app.py::evaluate --run-id RUN_ID
-uv run modal run cloud/modal_app.py::video --run-id RUN_ID --frames 150
-uv run modal volume get dwm-emb1-evaluation RUN_ID/checkpoint.pt outputs/checkpoints/RUN_ID.pt
+uv run modal run cloud/modal_app.py::train --config forward_dwm_probe --seed 42 --gpu L4
 ```
 
-The Modal commands above are **unexecuted** and would incur cloud charges. A small GPU smoke run is the next validation step before any larger experiment. See [Modal setup](docs/MODAL_SETUP.md).
+The first remote DWM probe has completed; `evaluate` and `video` are optional follow-ups, not prerequisites for training. Each new Modal invocation consumes cloud resources. See [Modal setup](docs/MODAL_SETUP.md).
 
 ## Research sources
 
