@@ -82,9 +82,16 @@ class WujiEnv:
         self.tip_bodies = {self.model.site_bodyid[i] for i in self.tip_sites}
         self.tip_geoms = np.array(
             [
-                i
-                for i in range(self.model.ngeom)
-                if self.model.geom_bodyid[i] in self.tip_bodies and self.model.geom_contype[i]
+                next(
+                    g
+                    for g in range(self.model.ngeom)
+                    if self.model.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH
+                    and mujoco.mj_id2name(
+                        self.model, mujoco.mjtObj.mjOBJ_MESH, int(self.model.geom_dataid[g])
+                    )
+                    == f"finger{i}_tip_link_collision"
+                )
+                for i in range(1, 6)
             ]
         )
         self.base_tip_friction = self.model.geom_friction[self.tip_geoms].copy()
@@ -100,8 +107,16 @@ class WujiEnv:
             or np.any(self.nominal_q > self.limits[:, 1])
         ):
             raise ValueError("nominal stance violates WUJI joint limits")
-        self.nominal_height = float(stance["palm_height_m"])
-        self.nominal_tips = None
+        self.reference_q = np.asarray(stance["settled_joint_positions_rad"], dtype=np.float64)
+        self.control_offset = np.asarray(stance["control_frame_offset_wxyz"], dtype=np.float64)
+        self.nominal_tips = np.asarray(stance["nominal_tip_positions_v_m"], dtype=np.float64)
+        if (
+            self.reference_q.shape != (20,)
+            or self.control_offset.shape != (4,)
+            or self.nominal_tips.shape != (5, 3)
+        ):
+            raise ValueError("invalid settled stance calibration")
+        self.nominal_height = float(stance["settled_root_pos_m"][2])
         self.reset()
 
     @property
@@ -135,10 +150,8 @@ class WujiEnv:
             body = int(self.model.geom_bodyid[geom])
             if body == self.palm_body:
                 palm = True
-            elif body in self.tip_bodies:
-                for i, site in enumerate(self.tip_sites):
-                    if self.model.site_bodyid[site] == body:
-                        tip[i] = 1.0
+            elif geom in self.tip_geoms:
+                tip[np.flatnonzero(self.tip_geoms == geom)[0]] = 1.0
             else:
                 other = True
         return tip, palm, other
@@ -174,8 +187,6 @@ class WujiEnv:
         self.lift_ema = np.zeros((5, 2))
         self.had_contact = np.zeros(5)
         mujoco.mj_forward(self.model, self.data)
-        if self.nominal_tips is None:
-            self.nominal_tips = self._tip_local()
         frame = self._frame()
         self.history = np.tile(frame, (self.cfg.history, 1))
         return self.observation(), self.state()
@@ -190,13 +201,26 @@ class WujiEnv:
             ]
         )
 
+    def _control_quat(self):
+        out = np.empty(4)
+        mujoco.mju_mulQuat(out, self.data.qpos[3:7], self.control_offset)
+        return out
+
+    def _tip_v(self):
+        return np.stack(
+            [
+                quat_rotate_inverse(self._control_quat(), p - self.data.xpos[self.palm_body])
+                for p in self.data.site_xpos[self.tip_sites]
+            ]
+        )
+
     def _frame(self):
         q = self.data.qpos[3:7]
         gravity = quat_rotate_inverse(q, np.array([0.0, 0.0, -1.0]))
         angvel = quat_rotate_inverse(q, self.data.qvel[3:6])
         return np.concatenate(
             [
-                self.data.qpos[self.qidx] - self.nominal_q,
+                self.data.qpos[self.qidx] - self.reference_q,
                 gravity,
                 angvel,
                 self.previous_action,
@@ -227,11 +251,11 @@ class WujiEnv:
         ).astype(np.float32)
 
     def _reward(self, action, old_tip):
-        q = self.data.qpos[3:7]
+        q = self._control_quat()
         local_v = quat_rotate_inverse(q, self.data.qvel[:3])
         local_w = quat_rotate_inverse(q, self.data.qvel[3:6])
         gravity = quat_rotate_inverse(q, np.array([0.0, 0.0, -1.0]))
-        tips = self._tip_local()
+        tips = self._tip_v()
         contact, palm, other = self._contact()
         tracking = math.exp(-np.sum((local_v[:2] - self.command[:2]) ** 2) / 0.1**2)
         yaw = math.exp(-((local_w[2] - self.command[2]) ** 2) / 0.225**2)
@@ -282,8 +306,8 @@ class WujiEnv:
             components["lift"] = 6.25 * np.sum(gate * smoothstep)
             direction = np.sum(tip_v[:, :2] * self.command[None, :2], axis=-1) / max(speed, 1e-8)
             components["direction"] = -0.5 * np.sum(gate * np.maximum(-direction, 0))
-            components["vertical_velocity"] = -2 * self.data.qvel[2] ** 2
-            components["roll_pitch_rate"] = -0.05 * np.sum(self.data.qvel[3:5] ** 2)
+            components["vertical_velocity"] = -2 * local_v[2] ** 2
+            components["roll_pitch_rate"] = -0.05 * np.sum(local_w[:2] ** 2)
         return self.cfg.control_dt * sum(components.values()), components, contact, palm
 
     def step(self, action):
@@ -292,7 +316,7 @@ class WujiEnv:
         )
         if action.shape != (20,):
             raise ValueError(f"expected 20 actions, got {action.shape}")
-        old_tip = self._tip_local()
+        old_tip = self._tip_v()
         self.target = np.clip(
             self.target + self.cfg.action_scale * np.tanh(action),
             self.limits[:, 0],
@@ -309,7 +333,7 @@ class WujiEnv:
         self.steps += 1
         frame = self._frame()
         self.history = np.concatenate([self.history[1:], frame[None]], axis=0)
-        q = self.data.qpos[3:7]
+        q = self._control_quat()
         down = quat_rotate_inverse(q, np.array([0.0, 0.0, -1.0]))
         terminated = bool(
             palm

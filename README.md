@@ -22,6 +22,9 @@ The MJLab Research and MuJoCo Warp dependencies are available with `uv sync --fr
 ```bash
 uv run wuji-dwm smoke --steps 100
 uv run python scripts/view_hand.py
+uv run python scripts/pose_editor.py
+uv run python scripts/pose_editor.py --load outputs/manual_stance.json
+uv run python scripts/calibrate_stance.py  # reproduce the four-second stance reference
 uv run wuji-dwm benchmark --steps 1000
 uv run --extra gpu python scripts/mjlab_smoke.py --device cpu --num-envs 2 --steps 20
 uv run wuji-dwm train --config smoke --seed 42
@@ -36,7 +39,9 @@ uv run wuji-dwm export outputs/runs/RUN_ID --output outputs/checkpoints/RUN_ID_a
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q
 ```
 
-Local training defaults to independent CPU MuJoCo environments. Set `sim_backend: mjlab_warp` and `sim_device: cpu` in a copied experiment YAML to exercise batched MJLab physics locally; short online DWM, PPO, and V2 randomized runs completed with this path. The configured nominal pose held three fingertip contacts without palm contact for a full 20-second zero-action episode in both physical backends on CPU. This is a simulated starting pose, not a hardware-calibrated stance or a learned controller. The 20-joint policy observation follows the paper's 8-frame, 49-value history (392 values). The privileged world-model state has 194 values, including controller delay/filter state, reward history, and randomized physical parameters.
+Local training defaults to independent CPU MuJoCo environments. Set `sim_backend: mjlab_warp` and `sim_device: cpu` in a copied experiment YAML to exercise batched MJLab physics locally; short online DWM, PPO, and V2 randomized runs completed with this path. The paper-inspired tilted stance settled into five fingertip contacts and completed a 20-second zero-action episode in both physical backends on CPU. `scripts/calibrate_stance.py` reproduces the four-second settling and stance-aligned control frame. This is a simulated starting pose without the paper's hardware payload or measured actuator calibration, not a learned controller. The 20-joint policy observation follows the paper's 8-frame, 49-value history (392 values). The privileged world-model state has 194 values, including controller delay/filter state, reward history, and randomized physical parameters.
+
+`pose_editor.py` lets you select a joint with LEFT/RIGHT, change and hold its target with UP/DOWN, save targets with S, and load them with L. R resets the physics while keeping the current targets. The default saved file is ignored `outputs/manual_stance.json`; pass it through `--load` to reopen the same joint targets. This editor drives the position actuators directly for manual pose work, so its keypress motion does not use the policy's delay/filter pipeline.
 
 ## Cloud
 

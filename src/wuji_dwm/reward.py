@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import torch
-from .models import StateLayout, represent
+from .models import StateLayout, qconj, qrot, represent
 
 
 def reward(
@@ -15,18 +15,30 @@ def reward(
     task="forward",
     version="v1",
     limits=None,
-    nominal_height=0.19,
+    nominal_height=None,
+    control_offset=None,
 ):
     """Returns per-step reward and its named components in Torch."""
     L = layout
     rep = represent(next_state, L)
+    if control_offset is None:
+        offset_conjugate = rep.new_tensor([1.0, 0.0, 0.0, 0.0])
+    else:
+        offset_conjugate = qconj(control_offset)
+    offset_body = offset_conjugate.expand(*rep.shape[:-1], 4)
+    gravity_v = qrot(offset_body, rep[..., 1:4])
+    velocity_v = qrot(offset_body, rep[..., 4:7])
+    angular_v = qrot(offset_body, rep[..., 7:10])
     command = state[..., L.command]
-    tip = next_state[..., L.tip].reshape(*next_state.shape[:-1], 5, 3)
-    prev_tip = state[..., L.tip].reshape_as(tip)
+    tip_body = next_state[..., L.tip].reshape(*next_state.shape[:-1], 5, 3)
+    prev_tip_body = state[..., L.tip].reshape_as(tip_body)
+    offset_tip = offset_conjugate.expand(*tip_body.shape[:-2], 5, 4)
+    tip = qrot(offset_tip, tip_body)
+    prev_tip = qrot(offset_tip, prev_tip_body)
     contact = next_state[..., L.contact]
-    tracking = torch.exp(-((rep[..., 4:6] - command[..., :2]) ** 2).sum(-1) / 0.1**2)
-    yaw = 0.5 * torch.exp(-((rep[..., 9] - command[..., 2]) ** 2) / 0.225**2)
-    tilt = -rep[..., 1:3].square().sum(-1)
+    tracking = torch.exp(-((velocity_v[..., :2] - command[..., :2]) ** 2).sum(-1) / 0.1**2)
+    yaw = 0.5 * torch.exp(-((angular_v[..., 2] - command[..., 2]) ** 2) / 0.225**2)
+    tilt = -gravity_v[..., :2].square().sum(-1)
     footprint = -30 * ((tip - nominal_tip) ** 2 * tip.new_tensor([0.25, 1.0, 1.0])).sum((-1, -2))
     clearance = -10 * torch.relu(0.06 - next_state[..., L.qpos][..., 2]).square()
     smooth = -0.01 * (action - state[..., L.previous_action]).square().sum(-1)
@@ -57,6 +69,8 @@ def reward(
         other=other,
     )
     if task in {"standing", "recovery"}:
+        if nominal_height is None:
+            raise ValueError("standing and recovery rewards require settled nominal height")
         terms["tracking"] = torch.zeros_like(tracking)
         terms["yaw"] = torch.zeros_like(yaw)
         height_weight = 10 if task == "standing" else 5
@@ -81,14 +95,18 @@ def reward(
         terms["direction"] = -0.5 * (gate * torch.nn.functional.softplus(-direction * 10) / 10).sum(
             -1
         )
-        terms["vertical_velocity"] = -2 * rep[..., 6].square()
-        terms["roll_pitch_rate"] = -0.05 * rep[..., 7:9].square().sum(-1)
+        terms["vertical_velocity"] = -2 * velocity_v[..., 2].square()
+        terms["roll_pitch_rate"] = -0.05 * angular_v[..., :2].square().sum(-1)
     return 0.02 * sum(terms.values()), terms
 
 
-def termination_probability(state, layout: StateLayout):
+def termination_probability(state, layout: StateLayout, control_offset=None):
     L = layout
     rep = represent(state, L)
+    if control_offset is None:
+        gravity_v = rep[..., 1:4]
+    else:
+        gravity_v = qrot(qconj(control_offset).expand(*rep.shape[:-1], 4), rep[..., 1:4])
     height = torch.sigmoid((0.05 - state[..., L.qpos][..., 2]) / 0.01)
-    tilt = torch.sigmoid((rep[..., 1:3].square().sum(-1) - 0.35) / 0.03)
+    tilt = torch.sigmoid((gravity_v[..., :2].square().sum(-1) - 0.35) / 0.03)
     return 1 - (1 - height) * (1 - tilt)

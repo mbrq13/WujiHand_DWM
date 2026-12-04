@@ -34,7 +34,7 @@ def main() -> Path:
     palm = world.find("body")
     stance = json.loads((ROOT / "configs/env/nominal_stance.json").read_text())
     palm.set("pos", f"0 0 {stance['palm_height_m']}")
-    palm.set("quat", "0 1 0 0")
+    palm.set("quat", " ".join(str(x) for x in stance["palm_quat_wxyz"]))
     palm.insert(0, ET.Element("freejoint", name="palm_free"))
     ET.SubElement(palm, "site", name="palm_frame", pos="0 0 0", size="0.003")
     for finger in range(1, 6):

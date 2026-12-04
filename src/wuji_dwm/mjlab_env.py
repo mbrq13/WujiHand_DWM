@@ -16,6 +16,7 @@ import torch
 from mjlab.sim.sim import MujocoCfg, Simulation, SimulationCfg
 
 from .env import MODEL, EnvConfig, WujiEnv
+from .models import qmul
 
 
 def _inverse_rotate(quat: torch.Tensor, vector: torch.Tensor) -> torch.Tensor:
@@ -66,6 +67,12 @@ class MjlabVectorEnv:
         self.qidx = torch.as_tensor(self.reference.qidx, device=self.device)
         self.nominal_q = torch.as_tensor(
             self.reference.nominal_q, dtype=torch.float32, device=self.device
+        )
+        self.reference_q = torch.as_tensor(
+            self.reference.reference_q, dtype=torch.float32, device=self.device
+        )
+        self.control_offset = torch.as_tensor(
+            self.reference.control_offset, dtype=torch.float32, device=self.device
         )
         self.limits = torch.as_tensor(
             self.reference.limits, dtype=torch.float32, device=self.device
@@ -138,6 +145,16 @@ class MjlabVectorEnv:
         tip_pos = self.sim.data.site_xpos[:, self.tip_sites]
         return _inverse_rotate(palm_quat[:, None].expand(-1, 5, -1), tip_pos - palm_pos[:, None])
 
+    def _control_quat(self) -> torch.Tensor:
+        return qmul(self.sim.data.qpos[:, 3:7], self.control_offset.expand(self.n, -1))
+
+    def _tip_v(self) -> torch.Tensor:
+        palm_pos = self.sim.data.xpos[:, self.palm_body]
+        tip_pos = self.sim.data.site_xpos[:, self.tip_sites]
+        return _inverse_rotate(
+            self._control_quat()[:, None].expand(-1, 5, -1), tip_pos - palm_pos[:, None]
+        )
+
     def _contacts(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         contacts = self.sim.data.contact
         pair = contacts.geom
@@ -149,7 +166,7 @@ class MjlabVectorEnv:
         valid = active & ground
         tip = torch.zeros((self.n, 5), dtype=torch.float32, device=self.device)
         for finger in range(5):
-            mask = valid & (body == self.tip_bodies[finger])
+            mask = valid & (other_geom == self.tip_geoms[finger])
             tip[:, finger].index_add_(0, world[mask], torch.ones_like(world[mask], dtype=tip.dtype))
         tip.clamp_(0, 1)
         palm = torch.zeros(self.n, dtype=torch.float32, device=self.device)
@@ -158,8 +175,8 @@ class MjlabVectorEnv:
         palm.clamp_(0, 1)
         other = torch.zeros_like(palm)
         other_mask = valid & (body != self.palm_body)
-        for finger_body in self.tip_bodies:
-            other_mask &= body != finger_body
+        for finger_geom in self.tip_geoms:
+            other_mask &= other_geom != finger_geom
         other.index_add_(
             0, world[other_mask], torch.ones_like(world[other_mask], dtype=other.dtype)
         )
@@ -175,7 +192,7 @@ class MjlabVectorEnv:
         angular = _inverse_rotate(quat, self.sim.data.qvel[:, 3:6])
         return torch.cat(
             (
-                qpos[:, self.qidx] - self.nominal_q,
+                qpos[:, self.qidx] - self.reference_q,
                 gravity,
                 angular,
                 self.previous_action,
@@ -261,13 +278,13 @@ class MjlabVectorEnv:
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
         qpos = self.sim.data.qpos
         qvel = self.sim.data.qvel
-        quat = qpos[:, 3:7]
+        quat = self._control_quat()
         local_v = _inverse_rotate(quat, qvel[:, :3])
         local_w = _inverse_rotate(quat, qvel[:, 3:6])
         gravity = _inverse_rotate(
             quat, torch.tensor([0.0, 0.0, -1.0], device=self.device).expand(self.n, -1)
         )
-        tips = self._tip_local()
+        tips = self._tip_v()
         contact, palm, other = self._contacts()
         tracking = torch.exp(
             -torch.sum((local_v[:, :2] - self.command[:, :2]) ** 2, dim=-1) / 0.1**2
@@ -327,8 +344,8 @@ class MjlabVectorEnv:
             components["direction"] = -0.5 * torch.sum(
                 gate * torch.clamp(-direction, min=0), dim=-1
             )
-            components["vertical_velocity"] = -2 * qvel[:, 2] ** 2
-            components["roll_pitch_rate"] = -0.05 * torch.sum(qvel[:, 3:5] ** 2, dim=-1)
+            components["vertical_velocity"] = -2 * local_v[:, 2] ** 2
+            components["roll_pitch_rate"] = -0.05 * torch.sum(local_w[:, :2] ** 2, dim=-1)
         reward = self.cfg.control_dt * sum(components.values())
         return reward, components, contact, palm
 
@@ -337,7 +354,7 @@ class MjlabVectorEnv:
         if action.shape != (self.n, 20):
             raise ValueError(f"expected actions {(self.n, 20)}, got {tuple(action.shape)}")
         action = torch.clamp(action, -self.cfg.action_limit, self.cfg.action_limit)
-        old_tip = self._tip_local().clone()
+        old_tip = self._tip_v().clone()
         self.target = torch.clamp(
             self.target + self.cfg.action_scale * torch.tanh(action),
             self.limits[:, 0],
@@ -357,7 +374,8 @@ class MjlabVectorEnv:
         self.history = torch.cat((self.history[:, 1:], self._frame()[:, None]), dim=1)
         qpos = self.sim.data.qpos
         down = _inverse_rotate(
-            qpos[:, 3:7], torch.tensor([0.0, 0.0, -1.0], device=self.device).expand(self.n, -1)
+            self._control_quat(),
+            torch.tensor([0.0, 0.0, -1.0], device=self.device).expand(self.n, -1),
         )
         terminated = (
             (palm > 0)

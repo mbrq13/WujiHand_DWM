@@ -148,7 +148,10 @@ def train(
         nominal_tip,
         nominal_height=env.reference.nominal_height,
         nominal_q=torch.as_tensor(
-            env.reference.nominal_q, dtype=torch.float32, device=learner_device
+            env.reference.reference_q, dtype=torch.float32, device=learner_device
+        ),
+        control_offset=torch.as_tensor(
+            env.reference.control_offset, dtype=torch.float32, device=learner_device
         ),
         task=env_cfg.task,
         version=env_cfg.reward,

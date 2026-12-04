@@ -1,0 +1,95 @@
+"""Settle the configured WUJI pose for four seconds and save its control frame.
+
+The published hand has an 80 g dorsal payload and hardware-calibrated actuators.
+This local calibration uses the unmodified official first-generation hand mass
+and therefore produces a paper-inspired, rather than paper-identical, stance.
+"""
+
+import json
+import math
+
+import mujoco
+import numpy as np
+
+from wuji_dwm.env import MODEL, ROOT, quat_rotate_inverse
+
+
+STANCE_PATH = ROOT / "configs/env/nominal_stance.json"
+
+
+def main() -> dict:
+    stance = json.loads(STANCE_PATH.read_text())
+    model = mujoco.MjModel.from_xml_path(str(MODEL))
+    data = mujoco.MjData(model)
+    joint_ids = np.array([model.actuator_trnid[i, 0] for i in range(20)])
+    qidx = model.jnt_qposadr[joint_ids]
+    target = np.asarray(stance["joint_positions_rad"], dtype=np.float64)
+    if target.shape != (20,):
+        raise ValueError("stance requires twenty joint targets")
+    mujoco.mj_resetData(model, data)
+    data.qpos[qidx] = target
+    data.ctrl[:] = target
+    mujoco.mj_forward(model, data)
+    if data.ncon:
+        raise ValueError("initial pose has ground penetration or self-contact")
+    duration = 4.0
+    for _ in range(round(duration / model.opt.timestep)):
+        mujoco.mj_step(model, data)
+
+    ground = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "ground")
+    palm = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "palm_link")
+    distal_ids = [
+        mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"finger{i}_link4") for i in range(1, 6)
+    ]
+    pad_geoms = [
+        next(
+            g
+            for g in range(model.ngeom)
+            if model.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH
+            and mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MESH, int(model.geom_dataid[g]))
+            == f"finger{i}_tip_link_collision"
+        )
+        for i in range(1, 6)
+    ]
+    tips = np.zeros(5, dtype=bool)
+    for contact in data.contact:
+        if ground not in (contact.geom1, contact.geom2):
+            continue
+        geom = contact.geom2 if contact.geom1 == ground else contact.geom1
+        body = int(model.geom_bodyid[geom])
+        if body == palm or geom not in pad_geoms:
+            raise ValueError("settled stance uses a non-fingertip ground contact")
+        tips[pad_geoms.index(geom)] = True
+    if not tips.all():
+        raise ValueError(f"settled stance has {int(tips.sum())} of five fingertip contacts")
+
+    root_quat = data.qpos[3:7].copy()
+    centroid = data.xpos[distal_ids[1:]].mean(axis=0) - data.xpos[palm]
+    yaw = math.atan2(centroid[1], centroid[0])
+    control_quat = np.array([math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)])
+    root_conjugate = root_quat * [1, -1, -1, -1]
+    offset = np.empty(4)
+    mujoco.mju_mulQuat(offset, root_conjugate, control_quat)
+    tip_sites = [
+        mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, f"finger{i}_tip") for i in range(1, 6)
+    ]
+    nominal_tips = [
+        quat_rotate_inverse(control_quat, data.site_xpos[site] - data.xpos[palm]).tolist()
+        for site in tip_sites
+    ]
+    stance.update(
+        settle_seconds=duration,
+        settled_root_pos_m=data.qpos[:3].tolist(),
+        settled_root_quat_wxyz=root_quat.tolist(),
+        settled_joint_positions_rad=data.qpos[qidx].tolist(),
+        control_frame_forward_yaw_rad=yaw,
+        control_frame_offset_wxyz=offset.tolist(),
+        nominal_tip_positions_v_m=nominal_tips,
+    )
+    STANCE_PATH.write_text(json.dumps(stance, indent=2) + "\n")
+    print(f"saved five-tip stance calibration to {STANCE_PATH}")
+    return stance
+
+
+if __name__ == "__main__":
+    main()

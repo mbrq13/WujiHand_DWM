@@ -26,8 +26,27 @@ def setup_models():
 
 def test_imagined_actor_frame_uses_nominal_joint_offsets():
     env, layout, _, _, _, state, _, _ = setup_models()
-    frame = actor_frame(state, layout, torch.tensor(env.nominal_q, dtype=torch.float32))
+    frame = actor_frame(state, layout, torch.tensor(env.reference_q, dtype=torch.float32))
     np.testing.assert_allclose(frame.squeeze(0).numpy(), env._frame(), atol=1e-6)
+
+
+def test_stance_frame_reward_matches_physical_continuous_terms():
+    env = WujiEnv()
+    state = torch.tensor(env.state())[None]
+    action = torch.zeros(1, 20)
+    _, next_state, _, _, _, info = env.step(np.zeros(20))
+    _, terms = reward(
+        state,
+        torch.tensor(next_state)[None],
+        action,
+        StateLayout(),
+        torch.tensor(env.nominal_tips, dtype=torch.float32),
+        limits=torch.tensor(env.limits, dtype=torch.float32),
+        nominal_height=env.nominal_height,
+        control_offset=torch.tensor(env.control_offset, dtype=torch.float32),
+    )
+    for name in ("tracking", "yaw", "tilt", "footprint", "clearance", "smooth", "joint_limit"):
+        np.testing.assert_allclose(float(terms[name][0]), info["components"][name], atol=1e-5)
 
 
 def test_world_model_supervised_and_rotations():
@@ -91,12 +110,23 @@ def test_bptt_gradients_and_frozen_model():
     grad = torch.autograd.grad(two[..., layout.qpos][..., 2].sum(), a)[0]
     assert torch.isfinite(grad).all() and grad.abs().sum() > 0
     next_state = model(state, a)
-    r, _ = reward(state, next_state, a, layout, tip)
+    offset = torch.tensor(env.control_offset, dtype=torch.float32)
+    r, _ = reward(state, next_state, a, layout, tip, control_offset=offset)
     assert torch.autograd.grad(r.sum(), a, retain_graph=True)[0].abs().sum() > 0
     old_actor = [p.clone() for p in actor.parameters()]
     old_model = [p.clone() for p in model.parameters()]
     old_critic = [p.clone() for p in critic.parameters()]
-    learner = BpttTrainer(actor, critic, model, layout, tip, horizon=3)
+    learner = BpttTrainer(
+        actor,
+        critic,
+        model,
+        layout,
+        tip,
+        nominal_height=env.nominal_height,
+        nominal_q=torch.tensor(env.reference_q, dtype=torch.float32),
+        control_offset=offset,
+        horizon=3,
+    )
     stats = learner.update(state, obs)
     assert stats["actor_grad_norm"] > 0
     assert any(not torch.equal(a, b) for a, b in zip(old_actor, actor.parameters()))
@@ -120,6 +150,7 @@ def test_v2_temporal_reward_state_has_gradients():
         layout,
         torch.tensor(env.nominal_tips, dtype=torch.float32),
         version="v2",
+        control_offset=torch.tensor(env.control_offset, dtype=torch.float32),
     )
     assert "lift" in terms and "direction" in terms
     assert predicted[..., layout.phase].item() > 0

@@ -48,5 +48,6 @@ def test_nominal_stance_remains_fingertip_supported_for_full_episode():
         assert not info["palm_contact"]
         if step == 999:
             assert truncated
-            assert info["contacts"].sum() >= 3
-    assert env.data.qpos[2] > 0.15
+            assert info["contacts"].sum() == 5
+            assert info["components"]["other"] == 0
+    assert env.data.qpos[2] > 0.12

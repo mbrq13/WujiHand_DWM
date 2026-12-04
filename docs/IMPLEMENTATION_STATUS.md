@@ -13,7 +13,7 @@
 | MJLab batched physical training environment | Yes | CPU parity and 16-transition DWM run | No GPU test |
 | Modal image and volume definitions | Yes | CLI parse only | No |
 | Headless video | Yes | Five-frame clip | No |
-| Stable nominal stance and calibrated hardware model | Simulated stance only | 20-second CPU and MJLab standing | No hardware calibration |
+| Five-tip nominal stance and calibrated hardware model | Simulated stance only | 20-second CPU and MJLab standing | No hardware calibration |
 
 The current repository does **not** satisfy the full research definition of done. In particular, GPU execution and validation, long-horizon model validation, exact paper reward reproduction, locomotion policy performance, hardware calibration, and final PPO-versus-DWM experiments remain outstanding. The nominal posture is stable under zero actions in simulation, but recovery from perturbations and locomotion remain unproved. No paid Modal workload or full training experiment has been run.
 
