@@ -64,4 +64,7 @@ def test_nominal_stance_remains_fingertip_supported_for_full_episode():
         support_hull.equations[:, :2] @ com_xy + support_hull.equations[:, 2]
     )
     assert support_margin > 0.025
-    assert np.all(np.diff(env.data.site_xpos[env.tip_sites, 1]) > 0.01)
+    tips = env.data.site_xpos[env.tip_sites]
+    palm_x = env.data.xpos[env.palm_body, 0]
+    assert np.all(tips[1:4, 0] < palm_x - 0.06)
+    assert np.all(np.diff(tips[:, 1]) < -0.01)

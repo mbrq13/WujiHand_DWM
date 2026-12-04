@@ -16,7 +16,7 @@ def main():
     a = p.parse_args()
     env = WujiEnv(EnvConfig(task="standing", episode_seconds=3600.0))
     env.reset()
-    flags = {"reset": False, "paused": False, "random": False, "side": False, "view_changed": False}
+    flags = {"reset": False, "paused": False, "random": False, "side": True, "view_changed": False}
     last_report = time.monotonic()
 
     def key(code):
@@ -35,7 +35,7 @@ def main():
             viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FREE
             viewer.cam.lookat[:] = [0.0, 0.0, 0.09]
             viewer.cam.distance = 0.36
-            viewer.cam.azimuth = 0
+            viewer.cam.azimuth = 90
             viewer.cam.elevation = -15
         while viewer.is_running():
             started = time.monotonic()
