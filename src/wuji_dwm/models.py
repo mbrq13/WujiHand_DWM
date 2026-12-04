@@ -123,11 +123,14 @@ def represent(state, layout: StateLayout):
     )
 
 
-def actor_frame(state, layout: StateLayout):
+def actor_frame(state, layout: StateLayout, nominal_q=None):
     rep = represent(state, layout)
+    joint_position = rep[..., 10 : 10 + layout.joints]
+    if nominal_q is not None:
+        joint_position = joint_position - nominal_q
     return torch.cat(
         [
-            rep[..., 10 : 10 + layout.joints],
+            joint_position,
             rep[..., 1:4],
             rep[..., 7:10],
             state[..., layout.previous_action],

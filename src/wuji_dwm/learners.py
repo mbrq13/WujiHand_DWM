@@ -75,6 +75,8 @@ class BpttTrainer:
         dynamics,
         layout: StateLayout,
         nominal_tip,
+        nominal_height=0.19,
+        nominal_q=None,
         task="forward",
         version="v1",
         horizon=8,
@@ -85,6 +87,8 @@ class BpttTrainer:
     ):
         self.actor, self.critic, self.dynamics = actor, critic, dynamics
         self.layout, self.nominal_tip = layout, nominal_tip
+        self.nominal_height = nominal_height
+        self.nominal_q = nominal_q
         self.task, self.version = task, version
         self.horizon, self.gamma, self.lam, self.grad_clip = horizon, gamma, lam, grad_clip
         self.actor_optimizer = torch.optim.Adam(actor.parameters(), lr=lr)
@@ -109,6 +113,7 @@ class BpttTrainer:
                 self.task,
                 self.version,
                 limits,
+                self.nominal_height,
             )
             done = termination_probability(next_state, self.layout)
             ret = ret + self.gamma**t * survival * r
@@ -116,7 +121,7 @@ class BpttTrainer:
             states.append(state.detach())
             rewards.append(r.detach())
             dones.append(done.detach())
-            frame = actor_frame(next_state, self.layout)
+            frame = actor_frame(next_state, self.layout, self.nominal_q)
             obs = torch.cat([obs[..., frame.shape[-1] :], frame], -1)
             state = next_state
         ret = ret + self.gamma**self.horizon * survival * self.critic(state)

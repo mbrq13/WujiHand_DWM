@@ -15,6 +15,7 @@ def reward(
     task="forward",
     version="v1",
     limits=None,
+    nominal_height=0.19,
 ):
     """Returns per-step reward and its named components in Torch."""
     L = layout
@@ -58,7 +59,10 @@ def reward(
     if task in {"standing", "recovery"}:
         terms["tracking"] = torch.zeros_like(tracking)
         terms["yaw"] = torch.zeros_like(yaw)
-        terms["height"] = -10 * (next_state[..., L.qpos][..., 2] - 0.205).square()
+        height_weight = 10 if task == "standing" else 5
+        terms["height"] = (
+            -height_weight * (next_state[..., L.qpos][..., 2] - nominal_height).square()
+        )
     if version == "v2":
         speed = torch.linalg.vector_norm(command[..., :2], dim=-1)
         ema = next_state[..., L.lift_ema].reshape(*next_state.shape[:-1], 5, 2)

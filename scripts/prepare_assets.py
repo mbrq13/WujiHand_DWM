@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from xml.etree import ElementTree as ET
+import json
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "outputs/repositories/mujoco-sim/wuji_hand_description/mjcf/right.xml"
@@ -14,7 +15,11 @@ def main() -> Path:
     root = ET.parse(SOURCE).getroot()
     compiler = root.find("compiler")
     compiler.set("meshdir", "../repositories/mujoco-sim/wuji_hand_description/meshes/right")
-    root.find("option").set("timestep", "0.005")
+    option = root.find("option")
+    option.set("timestep", "0.005")
+    # MuJoCo Warp does not support the source scene's RK4 integrator.
+    # Use Euler for both the CPU and batched physical backends.
+    option.set("integrator", "Euler")
     world = root.find("worldbody")
     ET.SubElement(
         world,
@@ -27,7 +32,8 @@ def main() -> Path:
         friction="0.88 0.005 0.0001",
     )
     palm = world.find("body")
-    palm.set("pos", "0 0 0.205")
+    stance = json.loads((ROOT / "configs/env/nominal_stance.json").read_text())
+    palm.set("pos", f"0 0 {stance['palm_height_m']}")
     palm.set("quat", "0 1 0 0")
     palm.insert(0, ET.Element("freejoint", name="palm_free"))
     ET.SubElement(palm, "site", name="palm_frame", pos="0 0 0", size="0.003")

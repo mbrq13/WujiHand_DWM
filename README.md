@@ -36,11 +36,11 @@ uv run wuji-dwm export outputs/runs/RUN_ID --output outputs/checkpoints/RUN_ID_a
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q
 ```
 
-Local training uses independent CPU MuJoCo environments. The nominal standing pose is currently a first pass and is **not yet physically stable over a full episode**. The 20-joint policy observation follows the paper's 8-frame, 49-value history (392 values). The privileged world-model state has 194 values, including controller delay/filter state, reward history, and randomized physical parameters.
+Local training defaults to independent CPU MuJoCo environments. Set `sim_backend: mjlab_warp` and `sim_device: cpu` in a copied experiment YAML to exercise batched MJLab physics locally; short online DWM, PPO, and V2 randomized runs completed with this path. The configured nominal pose held three fingertip contacts without palm contact for a full 20-second zero-action episode in both physical backends on CPU. This is a simulated starting pose, not a hardware-calibrated stance or a learned controller. The 20-joint policy observation follows the paper's 8-frame, 49-value history (392 values). The privileged world-model state has 194 values, including controller delay/filter state, reward history, and randomized physical parameters.
 
 ## Cloud
 
-The Modal image installs Python 3.13, uv, pinned upstream sources, MJLab Research, MuJoCo Warp, and this package. The generated model has compiled and stepped in batched MJLab MuJoCo Warp on the local CPU. The current training runner still uses CPU MuJoCo, including on a GPU container. GPU throughput claims and large experiments are therefore premature. No cloud job has been launched.
+The Modal image installs Python 3.13, uv, pinned upstream sources, MJLab Research, MuJoCo Warp, and this package. Remote training selects batched MJLab MuJoCo Warp physics; the policy, world model, and replay buffer still run on the CPU, with physical observations copied from the simulator each step. The batched environment and training loop passed CPU tests, but CUDA and the Modal image remain untested. GPU throughput claims and large experiments are therefore premature. No cloud job has been launched.
 
 ```bash
 uv sync --frozen --extra cloud
@@ -51,10 +51,10 @@ uv run modal run cloud/modal_app.py::benchmark --num-envs 2 --steps 100
 uv run modal run --detach cloud/modal_app.py::train --config smoke --seed 42 --gpu L4
 uv run modal run cloud/modal_app.py::evaluate --run-id RUN_ID
 uv run modal run cloud/modal_app.py::video --run-id RUN_ID --frames 150
-uv run modal volume get wuji-dwm-results RUN_ID/checkpoint.pt outputs/checkpoints/RUN_ID.pt
+uv run modal volume get dwm-emb1-evaluation RUN_ID/checkpoint.pt outputs/checkpoints/RUN_ID.pt
 ```
 
-The Modal commands above are **unexecuted** and would incur cloud charges. The first GPU-backed training command should be deferred until the GPU simulator path is implemented and validated. See [Modal setup](docs/MODAL_SETUP.md).
+The Modal commands above are **unexecuted** and would incur cloud charges. A small GPU smoke run is the next validation step before any larger experiment. See [Modal setup](docs/MODAL_SETUP.md).
 
 ## Research sources
 

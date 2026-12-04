@@ -37,3 +37,16 @@ def test_domain_randomization_is_recorded_in_privileged_state():
     assert 1.1 <= state[-1] <= 1.2
     assert np.allclose(env.model.geom_friction[env.tip_geoms], env.base_tip_friction * state[-2])
     assert np.allclose(env.model.actuator_gainprm[:, 0], env.base_gain * state[-1])
+
+
+def test_nominal_stance_remains_fingertip_supported_for_full_episode():
+    env = WujiEnv(EnvConfig(task="standing"))
+    assert env.data.ncon == 0
+    for step in range(1000):
+        _, _, _, terminated, truncated, info = env.step(np.zeros(20))
+        assert not terminated
+        assert not info["palm_contact"]
+        if step == 999:
+            assert truncated
+            assert info["contacts"].sum() >= 3
+    assert env.data.qpos[2] > 0.15

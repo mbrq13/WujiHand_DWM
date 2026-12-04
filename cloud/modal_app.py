@@ -1,4 +1,4 @@
-"""Pinned Modal image and remote entrypoints. Training currently uses the CPU simulator."""
+"""Pinned Modal image and remote entrypoints with MJLab Warp physical rollouts."""
 
 from pathlib import Path
 import os
@@ -6,7 +6,10 @@ import modal
 
 ROOT = Path(__file__).resolve().parents[1]
 app = modal.App("wuji-hand-dwm")
-volume = modal.Volume.from_name("wuji-dwm-results", create_if_missing=True)
+volume = modal.Volume.from_name(
+    "dwm-emb1-evaluation",
+    create_if_missing=True,
+)
 wandb_secret_name = os.environ.get("WUJI_WANDB_SECRET")
 wandb_secrets = [modal.Secret.from_name(wandb_secret_name)] if wandb_secret_name else []
 
@@ -103,13 +106,19 @@ def _warp_benchmark(num_envs: int = 512, steps: int = 100):
     return run(num_envs, steps, "cuda:0")
 
 
-@app.function(image=image, timeout=10800, volumes={"/results": volume}, gpu="L4",
-              secrets=wandb_secrets)
+@app.function(
+    image=image, timeout=10800, volumes={"/results": volume}, gpu="L4", secrets=wandb_secrets
+)
 def _train(config: str, seed: int, resume: str | None):
     from wuji_dwm.runner import train
 
     run = train(
-        config, seed, resume=resume, result_root="/results", checkpoint_callback=volume.commit
+        config,
+        seed,
+        resume=resume,
+        result_root="/results",
+        checkpoint_callback=volume.commit,
+        backend_override="mjlab_warp",
     )
     volume.commit()
     return run.name

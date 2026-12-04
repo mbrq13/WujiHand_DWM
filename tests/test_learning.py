@@ -5,7 +5,7 @@ from tensordict import TensorDict
 
 from wuji_dwm.env import EnvConfig, WujiEnv
 from wuji_dwm.learners import BpttTrainer, WorldModelTrainer
-from wuji_dwm.models import Actor, Critic, Dynamics, StateLayout
+from wuji_dwm.models import Actor, Critic, Dynamics, StateLayout, actor_frame
 from wuji_dwm.kinematics import DifferentiableFingertips
 from wuji_dwm.replay_buffer import FieldSpec, ReplayBuffer
 from wuji_dwm.reward import reward
@@ -22,6 +22,12 @@ def setup_models():
     o = torch.tensor(env.observation())[None]
     tip = torch.tensor(env.nominal_tips, dtype=torch.float32)
     return env, layout, dynamics, actor, critic, s, o, tip
+
+
+def test_imagined_actor_frame_uses_nominal_joint_offsets():
+    env, layout, _, _, _, state, _, _ = setup_models()
+    frame = actor_frame(state, layout, torch.tensor(env.nominal_q, dtype=torch.float32))
+    np.testing.assert_allclose(frame.squeeze(0).numpy(), env._frame(), atol=1e-6)
 
 
 def test_world_model_supervised_and_rotations():
@@ -41,7 +47,7 @@ def test_world_model_supervised_and_rotations():
 def test_controller_memory_transition_matches_physics_interface():
     env, layout, model, _, _, state, _, _ = setup_models()
     action = torch.linspace(-0.5, 0.5, 20)[None]
-    predicted = model(state, action)
+    predicted = model(state, action, torch.tensor(env.limits, dtype=torch.float32))
     physical = torch.tensor(env.step(action.squeeze(0).numpy())[1])[None]
     for field in (
         layout.target,

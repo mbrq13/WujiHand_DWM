@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import math
+import json
 
 import mujoco
 import numpy as np
@@ -12,6 +13,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = ROOT / "outputs/assets/wuji_right_locomotion.xml"
+STANCE = ROOT / "configs/env/nominal_stance.json"
 
 
 @dataclass
@@ -90,7 +92,15 @@ class WujiEnv:
         self.base_bias = self.model.actuator_biasprm[:, 1].copy()
         self.ground_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "ground")
         self.palm_body = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "palm_link")
-        self.nominal_q = np.zeros(20, dtype=np.float64)
+        stance = json.loads(STANCE.read_text())
+        self.nominal_q = np.asarray(stance["joint_positions_rad"], dtype=np.float64)
+        if (
+            self.nominal_q.shape != (20,)
+            or np.any(self.nominal_q < self.limits[:, 0])
+            or np.any(self.nominal_q > self.limits[:, 1])
+        ):
+            raise ValueError("nominal stance violates WUJI joint limits")
+        self.nominal_height = float(stance["palm_height_m"])
         self.nominal_tips = None
         self.reset()
 
@@ -153,6 +163,7 @@ class WujiEnv:
         self.data.qpos[:] = self.model.qpos0
         self.data.qpos[self.qidx] = self.nominal_q
         self.data.qvel[:] = 0
+        self.data.ctrl[:] = self.nominal_q
         self.command = self._sample_command()
         self.target = self.nominal_q.copy()
         self.filtered = self.nominal_q.copy()
@@ -250,9 +261,9 @@ class WujiEnv:
         if self.cfg.task == "standing":
             components["tracking"] = 0.0
             components["yaw"] = 0.0
-            components["height"] = -10 * (self.data.qpos[2] - 0.205) ** 2
+            components["height"] = -10 * (self.data.qpos[2] - self.nominal_height) ** 2
         elif self.cfg.task == "recovery":
-            components["height"] = -5 * (self.data.qpos[2] - 0.205) ** 2
+            components["height"] = -5 * (self.data.qpos[2] - self.nominal_height) ** 2
         if self.cfg.reward == "v2":
             speed = np.linalg.norm(self.command[:2])
             frequency = np.clip(1 + (speed - 0.02) / 0.14 * 2.5, 1, 3.5)
@@ -326,6 +337,18 @@ class CpuVectorEnv:
         self.n = n
         self.obs_dim = self.envs[0].obs_dim
         self.state_dim = self.envs[0].state_dim
+        self.reference = self.envs[0]
+
+    @property
+    def commands(self):
+        return np.stack([e.command for e in self.envs])
+
+    def reset_done(self, done):
+        obs = np.zeros((self.n, self.obs_dim), dtype=np.float32)
+        state = np.zeros((self.n, self.state_dim), dtype=np.float32)
+        for i in np.flatnonzero(done):
+            obs[i], state[i] = self.envs[i].reset()
+        return obs, state
 
     def reset(self):
         pairs = [e.reset() for e in self.envs]

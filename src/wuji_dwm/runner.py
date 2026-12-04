@@ -85,14 +85,31 @@ def evaluate(actor, cfg, seeds=(1000, 1001), max_steps=None):
     return scores
 
 
-def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoint_callback=None):
+def train(
+    config_name="smoke",
+    seed=42,
+    resume=None,
+    result_root=None,
+    checkpoint_callback=None,
+    backend_override=None,
+):
     cfg = load_config(config_name)
+    if backend_override is not None:
+        cfg["sim_backend"] = backend_override
     torch.manual_seed(seed)
     np.random.seed(seed)
     t0 = time.monotonic()
     env_cfg = EnvConfig(**cfg["env"])
     n = int(cfg["num_envs"])
-    env = CpuVectorEnv(n, env_cfg, seed)
+    backend = cfg.get("sim_backend", "cpu")
+    if backend == "cpu":
+        env = CpuVectorEnv(n, env_cfg, seed)
+    elif backend == "mjlab_warp":
+        from .mjlab_env import MjlabVectorEnv
+
+        env = MjlabVectorEnv(n, env_cfg, seed, device=cfg.get("sim_device", "cuda:0"))
+    else:
+        raise ValueError(f"unknown simulation backend {backend}")
     obs_np, state_np = env.reset()
     L = StateLayout(delay_steps=env_cfg.delay_steps)
     if state_np.shape[-1] != L.dim:
@@ -101,7 +118,7 @@ def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoin
     critic = Critic(env.state_dim, tuple(cfg.get("critic_hidden", [256, 128, 64])))
     dynamics = Dynamics(
         L,
-        DifferentiableFingertips(env.envs[0].model, env.envs[0].tip_sites),
+        DifferentiableFingertips(env.reference.model, env.reference.tip_sites),
         tuple(cfg.get("model_hidden", [512, 512, 256])),
         dt=env_cfg.control_dt,
         action_scale=env_cfg.action_scale,
@@ -109,13 +126,15 @@ def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoin
         reward_version=env_cfg.reward,
     )
     wm = WorldModelTrainer(dynamics, cfg.get("wm_lr", 2e-4), cfg.get("grad_clip", 1.0))
-    nominal_tip = torch.as_tensor(env.envs[0].nominal_tips, dtype=torch.float32)
+    nominal_tip = torch.as_tensor(env.reference.nominal_tips, dtype=torch.float32)
     bptt = BpttTrainer(
         actor,
         critic,
         dynamics,
         L,
         nominal_tip,
+        nominal_height=env.reference.nominal_height,
+        nominal_q=torch.as_tensor(env.reference.nominal_q, dtype=torch.float32),
         task=env_cfg.task,
         version=env_cfg.reward,
         horizon=cfg.get("horizon", 8),
@@ -175,7 +194,7 @@ def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoin
             dir=str(run_dir),
             config={"seed": seed, **cfg},
         )
-    limits = torch.as_tensor(env.envs[0].limits, dtype=torch.float32)
+    limits = torch.as_tensor(env.reference.limits, dtype=torch.float32)
     max_steps = int(cfg.get("max_physical_steps", 10000))
     max_imagined = int(cfg.get("max_imagined_transitions", 10**12))
     max_iters = int(cfg.get("max_iterations", 100))
@@ -248,6 +267,7 @@ def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoin
             ):
                 rollout[key].append(val)
             physical_rewards.extend(reward_np.tolist())
+            commands = env.commands
             for j, info in enumerate(infos):
                 for name, value in info["components"].items():
                     component_totals[name] = component_totals.get(name, 0.0) + float(value)
@@ -255,14 +275,18 @@ def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoin
                 palm_contact_total += int(info["palm_contact"])
                 forward_velocity_total += float(info["velocity"][0])
                 velocity_error_total += float(
-                    np.linalg.norm(info["velocity"][:2] - env.envs[j].command[:2])
+                    np.linalg.norm(info["velocity"][:2] - commands[j, :2])
                 )
                 action_magnitude_total += float(np.linalg.norm(action_t[j].numpy()))
                 completed_episodes += int(terminated[j] or truncated[j])
                 falls += int(terminated[j])
-            for j, (term, trunc) in enumerate(zip(terminated, truncated, strict=True)):
-                if term or trunc:
-                    next_obs[j], next_state[j] = env.envs[j].reset()
+            done_mask = terminated | truncated
+            if done_mask.any():
+                reset_obs, reset_state = env.reset_done(done_mask)
+                next_obs[done_mask], next_state[done_mask] = (
+                    reset_obs[done_mask],
+                    reset_state[done_mask],
+                )
             obs_np, state_np = next_obs, next_state
             physical_steps += n
             if physical_steps >= max_steps:
@@ -272,6 +296,8 @@ def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoin
         collection_seconds = time.monotonic() - collect_start
         stats = {
             "iteration": iteration,
+            "sim_backend": backend,
+            "physics_device": str(env.device) if backend == "mjlab_warp" else "cpu",
             "physical_steps": physical_steps,
             "evaluation_physical_steps": evaluation_physical_steps,
             "imagined_steps": imagined_steps,

@@ -17,7 +17,19 @@ def run(num_envs: int, steps: int, device: str) -> dict:
     model = mujoco.MjModel.from_xml_path(str(MODEL))
     sim = Simulation(
         num_envs,
-        SimulationCfg(mujoco=MujocoCfg(timestep=0.005), nconmax=128, njmax=512),
+        SimulationCfg(
+            mujoco=MujocoCfg(
+                timestep=0.005,
+                integrator="euler",
+                jacobian="sparse",
+                iterations=50,
+                tolerance=1e-10,
+                impratio=10,
+                ccd_iterations=35,
+            ),
+            nconmax=128,
+            njmax=512,
+        ),
         model=model,
         device=device,
     )
