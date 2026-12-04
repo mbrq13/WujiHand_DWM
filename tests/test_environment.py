@@ -1,5 +1,6 @@
 import numpy as np
 import mujoco
+from scipy.spatial import ConvexHull
 
 from wuji_dwm.env import EnvConfig, WujiEnv
 
@@ -51,3 +52,12 @@ def test_nominal_stance_remains_fingertip_supported_for_full_episode():
             assert info["contacts"].sum() == 5
             assert info["components"]["other"] == 0
     assert env.data.qpos[2] > 0.12
+    tip_xy = env.data.site_xpos[env.tip_sites, :2]
+    com_xy = (
+        env.data.xipos * env.model.body_mass[:, None]
+    ).sum(axis=0)[:2] / env.model.body_mass.sum()
+    support_hull = ConvexHull(tip_xy)
+    support_margin = -np.max(
+        support_hull.equations[:, :2] @ com_xy + support_hull.equations[:, 2]
+    )
+    assert support_margin > 0.015

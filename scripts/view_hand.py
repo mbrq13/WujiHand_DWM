@@ -7,14 +7,14 @@ import mujoco
 import mujoco.viewer
 import numpy as np
 
-from wuji_dwm.env import WujiEnv
+from wuji_dwm.env import EnvConfig, WujiEnv
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--action", nargs=20, type=float, default=[0.0] * 20)
     a = p.parse_args()
-    env = WujiEnv()
+    env = WujiEnv(EnvConfig(task="standing", episode_seconds=3600.0))
     env.reset()
     flags = {"reset": False, "paused": False, "random": False}
     last_report = time.monotonic()
@@ -28,6 +28,12 @@ def main():
             flags["random"] = not flags["random"]
 
     with mujoco.viewer.launch_passive(env.model, env.data, key_callback=key) as viewer:
+        with viewer.lock():
+            viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+            viewer.cam.lookat[:] = [0.0, 0.05, 0.065]
+            viewer.cam.distance = 0.32
+            viewer.cam.azimuth = 180
+            viewer.cam.elevation = -18
         while viewer.is_running():
             started = time.monotonic()
             if flags["reset"]:
