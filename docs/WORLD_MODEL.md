@@ -1,0 +1,5 @@
+# World model
+
+The dynamics network predicts body-frame linear and angular velocity increments, 20 joint-velocity increments, 15 local fingertip-position increments, and 5 contact probabilities. Root pose and joint positions are integrated analytically using the SuperMimic generalized-coordinate scheme. The quaternion is normalized. Controller accumulation, delay, filtering, phase, and lift moving-average state advance analytically. Running normalization applies to model inputs and actions.
+
+Training uses episode-safe sequences of physical transitions and a weighted multi-step pose, velocity, fingertip and contact loss. `wuji-dwm diagnose RUN_DIR` evaluates predictions against fresh physical trajectories from held-out seeds, including contact transitions. Contact is learned from distal-link ground collisions. Tip positions come from differentiable forward kinematics derived from the official body tree; a numerical comparison against MuJoCo yielded maximum position errors below 3e-8 m on five random poses. Contact probabilities are still learned and may bias imagined rewards.

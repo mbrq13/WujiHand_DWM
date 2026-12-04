@@ -1,0 +1,32 @@
+[build-system]
+requires = ["uv_build>=0.8.19,<0.9"]
+build-backend = "uv_build"
+
+[project]
+name = "wuji-dwm"
+version = "0.1.0"
+description = "WUJI hand locomotion with a generalized-coordinate differentiable world model"
+requires-python = ">=3.13,<3.14"
+dependencies = ["torch>=2.7", "mujoco>=3.3", "numpy>=2", "PyYAML>=6", "tensordict>=0.10", "imageio>=2.34", "imageio-ffmpeg<0.8"]
+
+[project.optional-dependencies]
+gpu = ["mjlab", "mujoco-warp"]
+cloud = ["modal>=1.0"]
+viz = ["matplotlib>=3.9", "imageio>=2.34"]
+logging = ["wandb>=0.22"]
+
+[tool.uv.sources]
+mjlab = { path = "outputs/repositories/mjlab_research", editable = true }
+
+[dependency-groups]
+dev = ["pytest>=9", "ruff>=0.14"]
+
+[project.scripts]
+wuji-dwm = "wuji_dwm.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["gpu: requires a compatible CUDA driver and GPU"]
+
+[tool.ruff]
+line-length = 100

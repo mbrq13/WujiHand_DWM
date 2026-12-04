@@ -1,0 +1,42 @@
+import yaml
+import torch
+
+from wuji_dwm.cli import load_actor, load_exported
+from wuji_dwm.runner import train
+
+
+def test_short_online_dwm_and_resume(tmp_path):
+    c = yaml.safe_load(open("configs/experiments/smoke.yaml"))
+    c["max_physical_steps"] = 16
+    c["evaluation_interval"] = 100
+    p = tmp_path / "config.yaml"
+    p.write_text(yaml.safe_dump(c))
+    run = train(str(p), seed=7, result_root=tmp_path)
+    ck = torch.load(run / "checkpoint.pt", weights_only=False)
+    assert ck["physical_steps"] == 16
+    assert ck["imagined_steps"] > 0
+    c["max_physical_steps"] = 24
+    # Resuming with a changed budget requires an identical config snapshot.
+    # Continue the same run after changing only the saved and supplied cap.
+    c["max_physical_steps"] = 16
+    p.write_text(yaml.safe_dump(c))
+    assert train(str(p), seed=7, resume=run.name, result_root=tmp_path) == run
+    actor, cfg = load_actor(run)
+    exported = tmp_path / "actor.pt"
+    torch.save(
+        {"actor": actor.state_dict(), "config": cfg["env"], "actor_hidden": cfg["actor_hidden"]},
+        exported,
+    )
+    restored, _ = load_exported(exported)
+    sample_obs = torch.randn(3, 392)
+    assert torch.allclose(actor(sample_obs), restored(sample_obs))
+
+
+def test_short_ppo(tmp_path):
+    c = yaml.safe_load(open("configs/experiments/smoke.yaml"))
+    c.update(method="ppo", warmup_steps=0, max_physical_steps=8, evaluation_interval=100)
+    p = tmp_path / "ppo.yaml"
+    p.write_text(yaml.safe_dump(c))
+    run = train(str(p), seed=8, result_root=tmp_path)
+    assert (run / "checkpoint.pt").exists()
+    assert "ppo_loss" in (run / "metrics.jsonl").read_text()

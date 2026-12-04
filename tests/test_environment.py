@@ -1,0 +1,39 @@
+import numpy as np
+import mujoco
+
+from wuji_dwm.env import EnvConfig, WujiEnv
+
+
+def test_official_floating_model_and_physics():
+    env = WujiEnv()
+    assert (env.model.nq, env.model.nv, env.model.nu) == (27, 26, 20)
+    assert env.model.jnt_type[0] == mujoco.mjtJoint.mjJNT_FREE
+    assert len(set(env.joint_ids)) == 20
+    assert env.data.ncon == 0  # no initial penetration
+    start_z = env.data.qpos[2]
+    obs, state, reward, term, trunc, info = env.step(np.zeros(20))
+    assert env.data.qpos[2] < start_z  # gravity moves the free palm
+    assert obs.shape == (392,) and state.shape == (env.state_dim,)
+    assert np.isfinite(obs).all() and np.isfinite(state).all() and np.isfinite(reward)
+    assert all(np.isfinite(v) for v in info["components"].values())
+
+
+def test_action_mapping_limits_and_timeout():
+    env = WujiEnv(EnvConfig(episode_seconds=0.04))
+    env.step(np.ones(20))
+    assert np.all(env.target <= env.limits[:, 1])
+    assert np.all(env.target >= env.limits[:, 0])
+    assert np.any(env.target != 0)
+    _, _, _, _, truncated, _ = env.step(np.zeros(20))
+    assert truncated
+
+
+def test_domain_randomization_is_recorded_in_privileged_state():
+    env = WujiEnv(
+        EnvConfig(domain_randomization=True, friction_range=(0.5, 0.6), gain_range=(1.1, 1.2))
+    )
+    _, state = env.reset()
+    assert 0.5 <= state[-2] <= 0.6
+    assert 1.1 <= state[-1] <= 1.2
+    assert np.allclose(env.model.geom_friction[env.tip_geoms], env.base_tip_friction * state[-2])
+    assert np.allclose(env.model.actuator_gainprm[:, 0], env.base_gain * state[-1])

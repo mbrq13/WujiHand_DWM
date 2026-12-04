@@ -1,0 +1,343 @@
+"""Genuine MuJoCo floating-base WUJI right-hand environment."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import math
+
+import mujoco
+import numpy as np
+
+
+ROOT = Path(__file__).resolve().parents[2]
+MODEL = ROOT / "outputs/assets/wuji_right_locomotion.xml"
+
+
+@dataclass
+class EnvConfig:
+    task: str = "forward"
+    reward: str = "v1"
+    control_dt: float = 0.02
+    physics_dt: float = 0.005
+    episode_seconds: float = 20.0
+    action_scale: float = 0.06
+    action_limit: float = 1.0
+    filter_hz: float = 3.0
+    delay_steps: int = 1
+    command: tuple[float, float, float] = (0.05, 0.0, 0.0)
+    history: int = 8
+    domain_randomization: bool = False
+    friction_range: tuple[float, float] = (0.3, 1.3)
+    gain_range: tuple[float, float] = (0.78, 1.22)
+
+
+def quat_rotate_inverse(q: np.ndarray, v: np.ndarray) -> np.ndarray:
+    out = np.empty(3)
+    mujoco.mju_rotVecQuat(out, v, np.array([q[0], -q[1], -q[2], -q[3]]))
+    return out
+
+
+class WujiEnv:
+    """A single physical environment; vector CPU runs use multiple instances."""
+
+    def __init__(self, cfg: EnvConfig | None = None, seed: int = 0, model_path: Path = MODEL):
+        self.cfg = cfg or EnvConfig()
+        if self.cfg.task not in {"standing", "forward", "omni", "recovery"}:
+            raise ValueError(self.cfg.task)
+        if not model_path.exists():
+            raise FileNotFoundError(f"{model_path}; run scripts/prepare_assets.py")
+        self.model = mujoco.MjModel.from_xml_path(str(model_path))
+        self.model.opt.timestep = self.cfg.physics_dt
+        self.data = mujoco.MjData(self.model)
+        self.rng = np.random.default_rng(seed)
+        self.seed = seed
+        self.nj = self.model.nu
+        if self.nj != 20 or self.model.nq != 27 or self.model.nv != 26:
+            raise ValueError(
+                f"unexpected official model dimensions {self.model.nq, self.model.nv, self.nj}"
+            )
+        self.joint_ids = np.array([self.model.actuator_trnid[i, 0] for i in range(20)])
+        self.qidx = self.model.jnt_qposadr[self.joint_ids]
+        self.vidx = self.model.jnt_dofadr[self.joint_ids]
+        if len(set(self.joint_ids)) != 20 or np.any(self.qidx < 7):
+            raise ValueError("actuator-to-joint mapping is invalid")
+        joint_limits = self.model.jnt_range[self.joint_ids]
+        actuator_limits = self.model.actuator_ctrlrange[:20]
+        self.limits = np.stack(
+            (
+                np.maximum(joint_limits[:, 0], actuator_limits[:, 0]),
+                np.minimum(joint_limits[:, 1], actuator_limits[:, 1]),
+            ),
+            axis=-1,
+        )
+        self.tip_sites = np.array(
+            [
+                mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, f"finger{i}_tip")
+                for i in range(1, 6)
+            ]
+        )
+        self.tip_bodies = {self.model.site_bodyid[i] for i in self.tip_sites}
+        self.tip_geoms = np.array(
+            [
+                i
+                for i in range(self.model.ngeom)
+                if self.model.geom_bodyid[i] in self.tip_bodies and self.model.geom_contype[i]
+            ]
+        )
+        self.base_tip_friction = self.model.geom_friction[self.tip_geoms].copy()
+        self.base_gain = self.model.actuator_gainprm[:, 0].copy()
+        self.base_bias = self.model.actuator_biasprm[:, 1].copy()
+        self.ground_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "ground")
+        self.palm_body = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "palm_link")
+        self.nominal_q = np.zeros(20, dtype=np.float64)
+        self.nominal_tips = None
+        self.reset()
+
+    @property
+    def obs_dim(self):
+        return self.cfg.history * (self.nj * 2 + 9)
+
+    @property
+    def state_dim(self):
+        return (
+            self.model.nq
+            + self.model.nv
+            + (3 + self.cfg.delay_steps + 1) * self.nj
+            + 3
+            + 1
+            + 10
+            + 5
+            + 15
+            + 5
+            + 2
+        )
+
+    def _contact(self):
+        tip = np.zeros(5, dtype=np.float64)
+        palm = False
+        other = False
+        for k in range(self.data.ncon):
+            con = self.data.contact[k]
+            if self.ground_id not in (con.geom1, con.geom2):
+                continue
+            geom = con.geom2 if con.geom1 == self.ground_id else con.geom1
+            body = int(self.model.geom_bodyid[geom])
+            if body == self.palm_body:
+                palm = True
+            elif body in self.tip_bodies:
+                for i, site in enumerate(self.tip_sites):
+                    if self.model.site_bodyid[site] == body:
+                        tip[i] = 1.0
+            else:
+                other = True
+        return tip, palm, other
+
+    def _sample_command(self):
+        if self.cfg.task in {"standing", "recovery"}:
+            return np.zeros(3)
+        if self.cfg.task == "forward":
+            return np.array(self.cfg.command, dtype=np.float64)
+        return self.rng.uniform([0, -0.16, -0.45], [0.16, 0.16, 0.45])
+
+    def reset(self):
+        mujoco.mj_resetData(self.model, self.data)
+        if self.cfg.domain_randomization:
+            self.friction_scale = self.rng.uniform(*self.cfg.friction_range)
+            self.gain_scale = self.rng.uniform(*self.cfg.gain_range)
+        else:
+            self.friction_scale = self.gain_scale = 1.0
+        self.model.geom_friction[self.tip_geoms] = self.base_tip_friction * self.friction_scale
+        self.model.actuator_gainprm[:, 0] = self.base_gain * self.gain_scale
+        self.model.actuator_biasprm[:, 1] = self.base_bias * self.gain_scale
+        self.data.qpos[:] = self.model.qpos0
+        self.data.qpos[self.qidx] = self.nominal_q
+        self.data.qvel[:] = 0
+        self.command = self._sample_command()
+        self.target = self.nominal_q.copy()
+        self.filtered = self.nominal_q.copy()
+        self.delay = np.tile(self.nominal_q, (self.cfg.delay_steps + 1, 1))
+        self.previous_action = np.zeros(20)
+        self.steps = 0
+        self.phase = 0.0
+        self.lift_ema = np.zeros((5, 2))
+        self.had_contact = np.zeros(5)
+        mujoco.mj_forward(self.model, self.data)
+        if self.nominal_tips is None:
+            self.nominal_tips = self._tip_local()
+        frame = self._frame()
+        self.history = np.tile(frame, (self.cfg.history, 1))
+        return self.observation(), self.state()
+
+    def _tip_local(self):
+        palm_pos = self.data.xpos[self.palm_body]
+        palm_quat = self.data.xquat[self.palm_body]
+        return np.stack(
+            [
+                quat_rotate_inverse(palm_quat, p - palm_pos)
+                for p in self.data.site_xpos[self.tip_sites]
+            ]
+        )
+
+    def _frame(self):
+        q = self.data.qpos[3:7]
+        gravity = quat_rotate_inverse(q, np.array([0.0, 0.0, -1.0]))
+        angvel = quat_rotate_inverse(q, self.data.qvel[3:6])
+        return np.concatenate(
+            [
+                self.data.qpos[self.qidx] - self.nominal_q,
+                gravity,
+                angvel,
+                self.previous_action,
+                self.command,
+            ]
+        )
+
+    def observation(self):
+        return self.history.reshape(-1).astype(np.float32).copy()
+
+    def state(self):
+        return np.concatenate(
+            [
+                self.data.qpos,
+                self.data.qvel,
+                self.target,
+                self.filtered,
+                self.delay.reshape(-1),
+                self.previous_action,
+                self.command,
+                [self.phase],
+                self.lift_ema.reshape(-1),
+                self.had_contact,
+                self._tip_local().reshape(-1),
+                self._contact()[0],
+                [self.friction_scale, self.gain_scale],
+            ]
+        ).astype(np.float32)
+
+    def _reward(self, action, old_tip):
+        q = self.data.qpos[3:7]
+        local_v = quat_rotate_inverse(q, self.data.qvel[:3])
+        local_w = quat_rotate_inverse(q, self.data.qvel[3:6])
+        gravity = quat_rotate_inverse(q, np.array([0.0, 0.0, -1.0]))
+        tips = self._tip_local()
+        contact, palm, other = self._contact()
+        tracking = math.exp(-np.sum((local_v[:2] - self.command[:2]) ** 2) / 0.1**2)
+        yaw = math.exp(-((local_w[2] - self.command[2]) ** 2) / 0.225**2)
+        tilt = -np.sum(gravity[:2] ** 2)
+        footprint = -30 * np.sum((tips - self.nominal_tips) ** 2 * [0.25, 1.0, 1.0])
+        clearance = -(max(0.0, 0.06 - self.data.qpos[2]) ** 2) * 10
+        smooth = -0.01 * np.sum((action - self.previous_action) ** 2)
+        action_penalty = -0.001 * np.sum(action**2)
+        qj = self.data.qpos[self.qidx]
+        width = self.limits[:, 1] - self.limits[:, 0]
+        margin = np.minimum((qj - self.limits[:, 0]) / width, (self.limits[:, 1] - qj) / width)
+        joint_limit = -0.1 * np.sum(np.maximum(0.05 - margin, 0) ** 2)
+        effort = -2.5e-5 * np.sum(self.data.qfrc_actuator**2)
+        components = dict(
+            tracking=tracking,
+            yaw=0.5 * yaw,
+            tilt=tilt,
+            footprint=footprint,
+            clearance=clearance,
+            smooth=smooth,
+            action_penalty=action_penalty,
+            joint_limit=joint_limit,
+            effort=effort,
+            palm=-float(palm),
+            other=-float(other),
+        )
+        if self.cfg.task == "standing":
+            components["tracking"] = 0.0
+            components["yaw"] = 0.0
+            components["height"] = -10 * (self.data.qpos[2] - 0.205) ** 2
+        elif self.cfg.task == "recovery":
+            components["height"] = -5 * (self.data.qpos[2] - 0.205) ** 2
+        if self.cfg.reward == "v2":
+            speed = np.linalg.norm(self.command[:2])
+            frequency = np.clip(1 + (speed - 0.02) / 0.14 * 2.5, 1, 3.5)
+            self.phase = (self.phase + 2 * np.pi * frequency * self.cfg.control_dt) % (2 * np.pi)
+            tip_v = (tips - old_tip) / self.cfg.control_dt
+            alpha = self.cfg.control_dt / (self.cfg.control_dt + 0.3)
+            wave = np.stack(
+                [np.cos(self.phase) * tip_v[:, 2], -np.sin(self.phase) * tip_v[:, 2]], -1
+            )
+            self.lift_ema = (1 - alpha) * self.lift_ema + alpha * wave
+            self.had_contact = np.maximum(self.had_contact, contact)
+            amp = np.linalg.norm(self.lift_ema, axis=-1)
+            smoothstep = np.clip((amp - 0.005) / 0.010, 0, 1)
+            smoothstep = smoothstep**2 * (3 - 2 * smoothstep)
+            gate = (1 - contact) * self.had_contact * (speed >= 0.02)
+            components["lift"] = 6.25 * np.sum(gate * smoothstep)
+            direction = np.sum(tip_v[:, :2] * self.command[None, :2], axis=-1) / max(speed, 1e-8)
+            components["direction"] = -0.5 * np.sum(gate * np.maximum(-direction, 0))
+            components["vertical_velocity"] = -2 * self.data.qvel[2] ** 2
+            components["roll_pitch_rate"] = -0.05 * np.sum(self.data.qvel[3:5] ** 2)
+        return self.cfg.control_dt * sum(components.values()), components, contact, palm
+
+    def step(self, action):
+        action = np.clip(
+            np.asarray(action, dtype=np.float64), -self.cfg.action_limit, self.cfg.action_limit
+        )
+        if action.shape != (20,):
+            raise ValueError(f"expected 20 actions, got {action.shape}")
+        old_tip = self._tip_local()
+        self.target = np.clip(
+            self.target + self.cfg.action_scale * np.tanh(action),
+            self.limits[:, 0],
+            self.limits[:, 1],
+        )
+        self.delay = np.concatenate([self.delay[1:], self.target[None]], axis=0)
+        alpha = 1 - math.exp(-2 * math.pi * self.cfg.filter_hz * self.cfg.control_dt)
+        self.filtered += alpha * (self.delay[0] - self.filtered)
+        self.data.ctrl[:] = self.filtered
+        for _ in range(round(self.cfg.control_dt / self.cfg.physics_dt)):
+            mujoco.mj_step(self.model, self.data)
+        reward, terms, contacts, palm = self._reward(action, old_tip)
+        self.previous_action = action.copy()
+        self.steps += 1
+        frame = self._frame()
+        self.history = np.concatenate([self.history[1:], frame[None]], axis=0)
+        q = self.data.qpos[3:7]
+        down = quat_rotate_inverse(q, np.array([0.0, 0.0, -1.0]))
+        terminated = bool(
+            palm
+            or self.data.qpos[2] < 0.04
+            or abs(down[0]) > math.sin(math.radians(35))
+            or abs(down[1]) > math.sin(math.radians(30))
+            or not np.all(np.isfinite(self.data.qpos))
+        )
+        if self.cfg.task == "recovery":
+            terminated = False
+        truncated = self.steps >= round(self.cfg.episode_seconds / self.cfg.control_dt)
+        info = dict(
+            components=terms,
+            contacts=contacts,
+            palm_contact=palm,
+            velocity=self.data.qvel[:3].copy(),
+            position=self.data.qpos[:3].copy(),
+        )
+        return self.observation(), self.state(), float(reward), terminated, truncated, info
+
+
+class CpuVectorEnv:
+    def __init__(self, n: int, cfg: EnvConfig, seed: int = 0):
+        self.envs = [WujiEnv(cfg, seed + i) for i in range(n)]
+        self.n = n
+        self.obs_dim = self.envs[0].obs_dim
+        self.state_dim = self.envs[0].state_dim
+
+    def reset(self):
+        pairs = [e.reset() for e in self.envs]
+        return np.stack([x[0] for x in pairs]), np.stack([x[1] for x in pairs])
+
+    def step(self, actions):
+        results = [e.step(a) for e, a in zip(self.envs, actions, strict=True)]
+        return (
+            np.stack([x[0] for x in results]),
+            np.stack([x[1] for x in results]),
+            np.array([x[2] for x in results], dtype=np.float32),
+            np.array([x[3] for x in results]),
+            np.array([x[4] for x in results]),
+            [x[5] for x in results],
+        )

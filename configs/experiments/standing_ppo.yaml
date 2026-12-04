@@ -1,0 +1,40 @@
+method: ppo
+num_envs: 16
+env:
+  task: standing
+  reward: v1
+  episode_seconds: 2.0
+  domain_randomization: false
+actor_hidden:
+- 512
+- 256
+- 128
+critic_hidden:
+- 256
+- 128
+- 64
+model_hidden:
+- 512
+- 512
+- 256
+replay_capacity: 2048
+warmup_steps: 0
+wm_batch_size: 256
+actor_batch_size: 256
+wm_batches: 10
+horizon: 16
+rollout_steps: 24
+max_physical_steps: 200000
+max_iterations: 10000
+max_runtime_seconds: 7200
+evaluation_interval: 50
+checkpoint_interval: 50
+wm_horizon: 8
+gamma: 0.99
+lam: 0.95
+grad_clip: 1.0
+ppo_clip: 0.2
+ppo_entropy: 0.005
+max_imagined_transitions: 100000000
+logging_backend: local
+max_gpu_memory_gb: 20

@@ -1,0 +1,37 @@
+method: dwm
+num_envs: 2
+env:
+  task: forward
+  reward: v1
+  episode_seconds: 2.0
+  domain_randomization: false
+actor_hidden:
+- 64
+- 64
+critic_hidden:
+- 64
+- 64
+model_hidden:
+- 128
+- 128
+replay_capacity: 128
+warmup_steps: 8
+wm_batch_size: 8
+actor_batch_size: 8
+wm_batches: 1
+horizon: 3
+rollout_steps: 4
+max_physical_steps: 32
+max_iterations: 10
+max_runtime_seconds: 120
+evaluation_interval: 10
+checkpoint_interval: 2
+wm_horizon: 2
+gamma: 0.99
+lam: 0.95
+grad_clip: 1.0
+ppo_clip: 0.2
+ppo_entropy: 0.005
+max_imagined_transitions: 200
+logging_backend: local
+max_gpu_memory_gb: 8

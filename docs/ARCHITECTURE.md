@@ -1,0 +1,15 @@
+# Architecture
+
+```mermaid
+flowchart LR
+  A[Physical MuJoCo WUJI] --> B[Episode-aware SuperMimic replay]
+  B --> C[Acceleration-level generalized-coordinate dynamics]
+  C --> D[Imagined rollouts]
+  D --> E[BPTT actor and GAE critic]
+  E --> A
+  A --> F[Physical PPO baseline]
+```
+
+`env.py` owns the physical right-hand scene, incremental target controller, action delay, 3 Hz filter, observations, rewards and contacts. `models.py` owns the full-state layout, generalized-coordinate representation, integrated dynamics, actor and critic. `reward.py` provides a Torch-only imagined reward and soft termination. `runner.py` collects real transitions, fits the world model, optimizes BPTT or PPO, logs metrics, and checkpoints state.
+
+The actor observes 8 × (20 joint angles + 3 projected gravity + 3 angular velocity + 20 previous action + 3 command) = 392 floats. The model sees root pose/velocity, joints, controller targets, filter and delay buffers, command, prior action, tip positions, contact, temporal lift state, and two randomized physical parameters. Its 194-dimensional layout is derived from `StateLayout`.

@@ -1,0 +1,213 @@
+"""Online supervised model fitting, BPTT actor-critic, and physical PPO."""
+
+from __future__ import annotations
+
+import torch
+from torch import nn
+from torch.distributions import Normal
+
+from .models import StateLayout, actor_frame
+from .reward import reward, termination_probability
+
+
+def gae_returns(values, last_value, rewards, dones, gamma=0.99, lam=0.95):
+    """SuperMimic GAE recurrence, with continuous soft-done support."""
+    out = torch.empty_like(values)
+    advantage = torch.zeros_like(last_value)
+    next_value = last_value
+    for t in reversed(range(len(values))):
+        alive = 1 - dones[t]
+        delta = rewards[t] + alive * gamma * next_value - values[t]
+        advantage = delta + alive * gamma * lam * advantage
+        out[t] = advantage + values[t]
+        next_value = values[t]
+    return out
+
+
+class WorldModelTrainer:
+    def __init__(self, dynamics: nn.Module, lr=2e-4, grad_clip=1.0):
+        self.dynamics = dynamics
+        self.grad_clip = grad_clip
+        self.optimizer = torch.optim.Adam(dynamics.parameters(), lr=lr)
+
+    def update(self, state, action, next_state, limits=None):
+        L = self.dynamics.layout
+        self.dynamics.train().requires_grad_(True)
+        self.dynamics.update_norm(state, action)
+        if state.ndim == 2:
+            state, action, next_state = state[:, None], action[:, None], next_state[:, None]
+        current = state[:, 0]
+        losses = []
+        for t in range(action.shape[1]):
+            pred = self.dynamics(current, action[:, t], limits)
+            target = next_state[:, t]
+            qerr = (pred[..., L.qpos] - target[..., L.qpos]).square()
+            # A quaternion and its negation encode the same orientation.
+            qp, qt = pred[..., 3:7], target[..., 3:7]
+            ori = torch.minimum((qp - qt).square().mean(-1), (qp + qt).square().mean(-1))
+            contact = nn.functional.binary_cross_entropy(
+                pred[..., L.contact].clamp(1e-6, 1 - 1e-6), target[..., L.contact]
+            )
+            losses.append(
+                100 * qerr[..., :3].mean()
+                + 100 * ori.mean()
+                + 10 * qerr[..., 7:].mean()
+                + (pred[..., L.qvel] - target[..., L.qvel]).square().mean()
+                + 10 * (pred[..., L.tip] - target[..., L.tip]).square().mean()
+                + 0.1 * contact
+            )
+            current = pred
+        loss = torch.stack(losses).mean()
+        self.optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        grad = nn.utils.clip_grad_norm_(self.dynamics.parameters(), self.grad_clip)
+        if not torch.isfinite(loss):
+            raise FloatingPointError("world model loss became non-finite")
+        self.optimizer.step()
+        return dict(world_model_loss=float(loss.detach()), model_grad_norm=float(grad))
+
+
+class BpttTrainer:
+    def __init__(
+        self,
+        actor,
+        critic,
+        dynamics,
+        layout: StateLayout,
+        nominal_tip,
+        task="forward",
+        version="v1",
+        horizon=8,
+        gamma=0.99,
+        lam=0.95,
+        lr=2e-4,
+        grad_clip=1.0,
+    ):
+        self.actor, self.critic, self.dynamics = actor, critic, dynamics
+        self.layout, self.nominal_tip = layout, nominal_tip
+        self.task, self.version = task, version
+        self.horizon, self.gamma, self.lam, self.grad_clip = horizon, gamma, lam, grad_clip
+        self.actor_optimizer = torch.optim.Adam(actor.parameters(), lr=lr)
+        self.critic_optimizer = torch.optim.Adam(critic.parameters(), lr=lr)
+
+    def update(self, initial_state, initial_obs, limits=None):
+        self.dynamics.eval().requires_grad_(False)
+        self.critic.eval().requires_grad_(False)
+        state, obs = initial_state.detach(), initial_obs.detach()
+        rewards, dones, states = [], [], []
+        survival = torch.ones(state.shape[0], device=state.device)
+        ret = torch.zeros_like(survival)
+        for t in range(self.horizon):
+            action = self.actor(obs)
+            next_state = self.dynamics(state, action, limits)
+            r, _ = reward(
+                state,
+                next_state,
+                action,
+                self.layout,
+                self.nominal_tip,
+                self.task,
+                self.version,
+                limits,
+            )
+            done = termination_probability(next_state, self.layout)
+            ret = ret + self.gamma**t * survival * r
+            survival = survival * (1 - done)
+            states.append(state.detach())
+            rewards.append(r.detach())
+            dones.append(done.detach())
+            frame = actor_frame(next_state, self.layout)
+            obs = torch.cat([obs[..., frame.shape[-1] :], frame], -1)
+            state = next_state
+        ret = ret + self.gamma**self.horizon * survival * self.critic(state)
+        actor_loss = -ret.mean()
+        self.actor_optimizer.zero_grad(set_to_none=True)
+        actor_loss.backward()
+        grad = nn.utils.clip_grad_norm_(self.actor.parameters(), self.grad_clip)
+        if not torch.isfinite(actor_loss):
+            raise FloatingPointError("actor loss became non-finite")
+        self.actor_optimizer.step()
+        self.critic.train().requires_grad_(True)
+        states_t = torch.stack(states)
+        rewards_t, dones_t = torch.stack(rewards), torch.stack(dones)
+        with torch.no_grad():
+            targets = gae_returns(
+                self.critic(states_t),
+                self.critic(state.detach()),
+                rewards_t,
+                dones_t,
+                self.gamma,
+                self.lam,
+            )
+        critic_loss = (self.critic(states_t) - targets).square().mean()
+        self.critic_optimizer.zero_grad(set_to_none=True)
+        critic_loss.backward()
+        nn.utils.clip_grad_norm_(self.critic.parameters(), self.grad_clip)
+        self.critic_optimizer.step()
+        return dict(
+            actor_loss=float(actor_loss.detach()),
+            critic_loss=float(critic_loss.detach()),
+            actor_grad_norm=float(grad),
+            imagined_transitions=initial_state.shape[0] * self.horizon,
+        )
+
+
+class PPOTrainer:
+    def __init__(
+        self, actor, critic, lr=3e-4, gamma=0.99, lam=0.95, clip=0.2, entropy=0.005, grad_clip=1.0
+    ):
+        self.actor, self.critic = actor, critic
+        self.log_std = nn.Parameter(torch.full((20,), -0.7))
+        self.optimizer = torch.optim.Adam(
+            [*actor.parameters(), *critic.parameters(), self.log_std], lr=lr
+        )
+        self.gamma, self.lam, self.clip, self.entropy = gamma, lam, clip, entropy
+        self.grad_clip = grad_clip
+
+    def act(self, obs):
+        mean = self.actor(obs)
+        normal = Normal(mean, self.log_std.exp())
+        raw = normal.rsample()
+        action = torch.tanh(raw)
+        logp = normal.log_prob(raw).sum(-1) - torch.log(1 - action.square() + 1e-6).sum(-1)
+        return action.detach(), logp.detach()
+
+    def update(
+        self, obs, states, actions, old_logp, rewards, dones, last_state, epochs=5, minibatches=4
+    ):
+        with torch.no_grad():
+            returns = gae_returns(
+                self.critic(states), self.critic(last_state), rewards, dones, self.gamma, self.lam
+            )
+            advantage = returns - self.critic(states)
+            advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-6)
+        obs, states, actions, old_logp = [x.flatten(0, 1) for x in (obs, states, actions, old_logp)]
+        returns, advantage = returns.flatten(), advantage.flatten()
+        n = len(obs)
+        losses = []
+        for _ in range(epochs):
+            for ids in torch.randperm(n, device=obs.device).chunk(minibatches):
+                normal = Normal(self.actor(obs[ids]), self.log_std.exp())
+                clipped = actions[ids].clamp(-0.99999, 0.99999)
+                raw = torch.atanh(clipped)
+                logp = normal.log_prob(raw).sum(-1) - torch.log(1 - clipped.square() + 1e-6).sum(-1)
+                ratio = (logp - old_logp[ids]).exp()
+                surrogate = torch.minimum(
+                    ratio * advantage[ids],
+                    ratio.clamp(1 - self.clip, 1 + self.clip) * advantage[ids],
+                )
+                value_loss = (self.critic(states[ids]) - returns[ids]).square().mean()
+                loss = (
+                    -surrogate.mean()
+                    + 0.5 * value_loss
+                    - self.entropy * normal.entropy().sum(-1).mean()
+                )
+                self.optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(
+                    [*self.actor.parameters(), *self.critic.parameters(), self.log_std],
+                    self.grad_clip,
+                )
+                self.optimizer.step()
+                losses.append(float(loss.detach()))
+        return dict(ppo_loss=sum(losses) / len(losses))

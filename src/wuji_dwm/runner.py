@@ -1,0 +1,351 @@
+"""Physical collection, online learning, evaluation, and atomic checkpoints."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import torch
+from tensordict import TensorDict
+
+from .env import CpuVectorEnv, EnvConfig, WujiEnv
+from .learners import BpttTrainer, PPOTrainer, WorldModelTrainer
+from .models import Actor, Critic, Dynamics, StateLayout
+from .kinematics import DifferentiableFingertips
+from .replay_buffer import FieldSpec, ReplayBuffer
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load_config(name):
+    import yaml
+
+    path = Path(name)
+    if not path.exists():
+        path = ROOT / "configs/experiments" / f"{name}.yaml"
+    return yaml.safe_load(path.read_text())
+
+
+def atomic_save(payload, path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
+    torch.save(payload, temp)
+    os.replace(temp, path)
+
+
+def make_buffer(num_envs, capacity, obs_dim, state_dim):
+    schema = {
+        "state": FieldSpec(state_dim),
+        "next_state": FieldSpec(state_dim),
+        "obs": FieldSpec(obs_dim),
+        "action": FieldSpec(20),
+        "terminated": FieldSpec(dtype=torch.bool),
+        "truncated": FieldSpec(dtype=torch.bool),
+    }
+    return ReplayBuffer(schema, capacity, num_envs)
+
+
+def evaluate(actor, cfg, seeds=(1000, 1001), max_steps=None):
+    scores = []
+    for seed in seeds:
+        env = WujiEnv(EnvConfig(**cfg["env"]), seed=seed)
+        obs, _ = env.reset()
+        reward_sum = 0.0
+        steps = 0
+        distance = 0.0
+        palm = 0
+        with torch.no_grad():
+            for _ in range(max_steps or round(env.cfg.episode_seconds / env.cfg.control_dt)):
+                action = actor(torch.as_tensor(obs)[None]).squeeze(0).numpy()
+                obs, _, r, done, trunc, info = env.step(action)
+                reward_sum += r
+                steps += 1
+                palm += int(info["palm_contact"])
+                distance = float(info["position"][0])
+                if done or trunc:
+                    break
+        scores.append(
+            dict(
+                seed=seed,
+                return_=reward_sum,
+                steps=steps,
+                forward_distance=distance,
+                palm_contact_rate=palm / steps,
+                fell=bool(done),
+            )
+        )
+    return scores
+
+
+def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoint_callback=None):
+    cfg = load_config(config_name)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    t0 = time.monotonic()
+    env_cfg = EnvConfig(**cfg["env"])
+    n = int(cfg["num_envs"])
+    env = CpuVectorEnv(n, env_cfg, seed)
+    obs_np, state_np = env.reset()
+    L = StateLayout(delay_steps=env_cfg.delay_steps)
+    if state_np.shape[-1] != L.dim:
+        raise ValueError(f"state layout {state_np.shape[-1]} != {L.dim}")
+    actor = Actor(env.obs_dim, tuple(cfg.get("actor_hidden", [512, 256, 128])))
+    critic = Critic(env.state_dim, tuple(cfg.get("critic_hidden", [256, 128, 64])))
+    dynamics = Dynamics(
+        L,
+        DifferentiableFingertips(env.envs[0].model, env.envs[0].tip_sites),
+        tuple(cfg.get("model_hidden", [512, 512, 256])),
+        dt=env_cfg.control_dt,
+        action_scale=env_cfg.action_scale,
+        filter_hz=env_cfg.filter_hz,
+        reward_version=env_cfg.reward,
+    )
+    wm = WorldModelTrainer(dynamics, cfg.get("wm_lr", 2e-4), cfg.get("grad_clip", 1.0))
+    nominal_tip = torch.as_tensor(env.envs[0].nominal_tips, dtype=torch.float32)
+    bptt = BpttTrainer(
+        actor,
+        critic,
+        dynamics,
+        L,
+        nominal_tip,
+        task=env_cfg.task,
+        version=env_cfg.reward,
+        horizon=cfg.get("horizon", 8),
+        gamma=cfg.get("gamma", 0.99),
+        lam=cfg.get("lam", 0.95),
+        lr=cfg.get("actor_lr", 2e-4),
+        grad_clip=cfg.get("grad_clip", 1.0),
+    )
+    ppo = PPOTrainer(
+        actor,
+        critic,
+        lr=cfg.get("ppo_lr", 3e-4),
+        gamma=cfg.get("gamma", 0.99),
+        lam=cfg.get("lam", 0.95),
+        clip=cfg.get("ppo_clip", 0.2),
+        entropy=cfg.get("ppo_entropy", 0.005),
+        grad_clip=cfg.get("grad_clip", 1.0),
+    )
+    replay = make_buffer(n, int(cfg.get("replay_capacity", 2048)), env.obs_dim, env.state_dim)
+    root = Path(result_root or ROOT / "outputs/runs")
+    if resume:
+        run_dir = root / resume
+        checkpoint = torch.load(run_dir / "checkpoint.pt", map_location="cpu", weights_only=False)
+        if checkpoint["config"] != cfg or checkpoint["seed"] != seed:
+            raise ValueError("resume config or seed mismatch")
+        actor.load_state_dict(checkpoint["actor"])
+        critic.load_state_dict(checkpoint["critic"])
+        dynamics.load_state_dict(checkpoint["dynamics"])
+        wm.optimizer.load_state_dict(checkpoint["wm_optimizer"])
+        bptt.actor_optimizer.load_state_dict(checkpoint["actor_optimizer"])
+        bptt.critic_optimizer.load_state_dict(checkpoint["critic_optimizer"])
+        ppo.optimizer.load_state_dict(checkpoint["ppo_optimizer"])
+        ppo.log_std.data.copy_(checkpoint["ppo_log_std"])
+        replay._storage = checkpoint["replay_storage"]
+        replay._step, replay.num_transitions = checkpoint["replay_step"], checkpoint["replay_count"]
+        torch.set_rng_state(checkpoint["torch_rng"])
+        np.random.set_state(checkpoint["numpy_rng"])
+        start_iteration = checkpoint["iteration"] + 1
+        physical_steps = checkpoint["physical_steps"]
+        imagined_steps = checkpoint["imagined_steps"]
+    else:
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8]
+        run_dir = root / run_id
+        run_dir.mkdir(parents=True, exist_ok=False)
+        start_iteration = physical_steps = imagined_steps = 0
+    (run_dir / "config.json").write_text(json.dumps(dict(config=cfg, seed=seed), indent=2))
+    logs = run_dir / "metrics.jsonl"
+    wandb_run = None
+    if cfg.get("logging_backend", "local") == "wandb" and os.environ.get("WANDB_API_KEY"):
+        import wandb
+
+        wandb_run = wandb.init(
+            project="wuji-dwm",
+            id=run_dir.name,
+            resume="allow" if resume else None,
+            dir=str(run_dir),
+            config={"seed": seed, **cfg},
+        )
+    limits = torch.as_tensor(env.envs[0].limits, dtype=torch.float32)
+    max_steps = int(cfg.get("max_physical_steps", 10000))
+    max_imagined = int(cfg.get("max_imagined_transitions", 10**12))
+    max_iters = int(cfg.get("max_iterations", 100))
+    max_seconds = float(cfg.get("max_runtime_seconds", 3600))
+    method = cfg["method"]
+    if method not in {"dwm", "ppo", "wm"}:
+        raise ValueError(f"unknown method {method}")
+    for iteration in range(start_iteration, max_iters):
+        if physical_steps >= max_steps or time.monotonic() - t0 >= max_seconds:
+            break
+        actor.norm.update(torch.as_tensor(obs_np))
+        critic.norm.update(torch.as_tensor(state_np))
+        rollout = {key: [] for key in ("obs", "state", "action", "logp", "reward", "done")}
+        physical_rewards = []
+        collect_start = time.monotonic()
+        for _ in range(
+            min(int(cfg.get("rollout_steps", 24)), max(1, (max_steps - physical_steps) // n))
+        ):
+            if physical_steps + n > max_steps or time.monotonic() - t0 >= max_seconds:
+                break
+            obs_t = torch.as_tensor(obs_np)
+            state_t = torch.as_tensor(state_np)
+            if method == "ppo" and physical_steps >= cfg.get("warmup_steps", 0):
+                action_t, logp_t = ppo.act(obs_t)
+            elif method == "wm" or physical_steps < cfg.get("warmup_steps", 0):
+                action_t = torch.empty(n, 20).uniform_(-0.15, 0.15)
+                logp_t = torch.zeros(n)
+            else:
+                with torch.no_grad():
+                    action_t = actor(obs_t)
+                logp_t = torch.zeros(n)
+            next_obs, next_state, reward_np, terminated, truncated, _ = env.step(action_t.numpy())
+            train_reward = reward_np.copy()
+            if method == "ppo" and truncated.any():
+                with torch.no_grad():
+                    bootstrap = critic(torch.as_tensor(next_state[truncated]))
+                train_reward[truncated] += cfg.get("gamma", 0.99) * bootstrap.numpy()
+            td = TensorDict(
+                dict(
+                    state=state_t,
+                    next_state=torch.as_tensor(next_state.copy()),
+                    obs=obs_t,
+                    action=action_t,
+                    terminated=torch.as_tensor(terminated),
+                    truncated=torch.as_tensor(truncated),
+                ),
+                batch_size=[n],
+            )
+            replay.insert(td)
+            for key, val in zip(
+                rollout,
+                (
+                    obs_t,
+                    state_t,
+                    action_t,
+                    logp_t,
+                    torch.as_tensor(train_reward),
+                    torch.as_tensor(terminated | truncated),
+                ),
+            ):
+                rollout[key].append(val)
+            physical_rewards.extend(reward_np.tolist())
+            for j, (term, trunc) in enumerate(zip(terminated, truncated, strict=True)):
+                if term or trunc:
+                    next_obs[j], next_state[j] = env.envs[j].reset()
+            obs_np, state_np = next_obs, next_state
+            physical_steps += n
+            if physical_steps >= max_steps:
+                break
+        if not physical_rewards:
+            break
+        collection_seconds = time.monotonic() - collect_start
+        stats = {
+            "iteration": iteration,
+            "physical_steps": physical_steps,
+            "imagined_steps": imagined_steps,
+            "physical_reward_mean": float(np.mean(physical_rewards)),
+            "wall_seconds": time.monotonic() - t0,
+            "collection_seconds": collection_seconds,
+            "physical_transitions_per_second": len(physical_rewards)
+            / max(collection_seconds, 1e-9),
+            "gpu_model": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+            "peak_gpu_bytes": torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0,
+        }
+        if method == "ppo" and physical_steps > cfg.get("warmup_steps", 0):
+            policy_start = time.monotonic()
+            batch = {k: torch.stack(v) for k, v in rollout.items()}
+            stats.update(
+                ppo.update(
+                    batch["obs"],
+                    batch["state"],
+                    batch["action"],
+                    batch["logp"],
+                    batch["reward"],
+                    batch["done"].float(),
+                    torch.as_tensor(state_np),
+                    epochs=cfg.get("ppo_epochs", 5),
+                )
+            )
+            stats["policy_optimization_seconds"] = time.monotonic() - policy_start
+        elif method in {"dwm", "wm"} and physical_steps >= cfg.get("warmup_steps", 128):
+            wm_start = time.monotonic()
+            for _ in range(int(cfg.get("wm_batches", 2))):
+                sample = replay.sample(
+                    int(cfg.get("wm_horizon", 1)), int(cfg.get("wm_batch_size", 32))
+                )
+                stats.update(
+                    wm.update(sample["state"], sample["action"], sample["next_state"], limits)
+                )
+            stats["world_model_optimization_seconds"] = time.monotonic() - wm_start
+            if method == "dwm":
+                expected = int(cfg.get("actor_batch_size", 32)) * int(cfg.get("horizon", 8))
+                if imagined_steps + expected <= max_imagined:
+                    policy_start = time.monotonic()
+                    start = replay.sample(1, int(cfg.get("actor_batch_size", 32)))[:, 0]
+                    stats.update(bptt.update(start["state"], start["obs"], limits))
+                    imagined_steps += stats["imagined_transitions"]
+                    stats["imagined_steps"] = imagined_steps
+                    stats["policy_optimization_seconds"] = time.monotonic() - policy_start
+        if iteration % int(cfg.get("evaluation_interval", 10)) == 0:
+            eval_start = time.monotonic()
+            stats["evaluation"] = evaluate(actor, cfg, seeds=(1000, 1001), max_steps=100)
+            stats["evaluation_seconds"] = time.monotonic() - eval_start
+        hourly_rate = cfg.get("gpu_hourly_rate_usd") or os.environ.get("WUJI_GPU_HOURLY_RATE")
+        if hourly_rate is not None:
+            stats["estimated_gpu_cost_usd"] = (time.monotonic() - t0) / 3600 * float(hourly_rate)
+        memory_limit = cfg.get("max_gpu_memory_gb")
+        memory_exceeded = bool(
+            memory_limit is not None
+            and torch.cuda.is_available()
+            and torch.cuda.max_memory_allocated() > float(memory_limit) * 1024**3
+        )
+        stats["gpu_memory_limit_exceeded"] = memory_exceeded
+        with logs.open("a") as out:
+            out.write(json.dumps(stats) + "\n")
+        if wandb_run is not None:
+            wandb_run.log(
+                {k: v for k, v in stats.items() if isinstance(v, (int, float))}, step=physical_steps
+            )
+        if (
+            iteration % int(cfg.get("checkpoint_interval", 10)) == 0
+            or physical_steps >= max_steps
+            or memory_exceeded
+        ):
+            atomic_save(
+                dict(
+                    config=cfg,
+                    seed=seed,
+                    iteration=iteration,
+                    physical_steps=physical_steps,
+                    imagined_steps=imagined_steps,
+                    actor=actor.state_dict(),
+                    critic=critic.state_dict(),
+                    dynamics=dynamics.state_dict(),
+                    wm_optimizer=wm.optimizer.state_dict(),
+                    actor_optimizer=bptt.actor_optimizer.state_dict(),
+                    critic_optimizer=bptt.critic_optimizer.state_dict(),
+                    ppo_optimizer=ppo.optimizer.state_dict(),
+                    ppo_log_std=ppo.log_std.detach(),
+                    replay_storage=replay._storage,
+                    replay_step=replay._step,
+                    replay_count=replay.num_transitions,
+                    torch_rng=torch.get_rng_state(),
+                    numpy_rng=np.random.get_state(),
+                ),
+                run_dir / "checkpoint.pt",
+            )
+            if checkpoint_callback is not None:
+                checkpoint_callback()
+        if memory_exceeded:
+            break
+    if wandb_run is not None:
+        wandb_run.finish()
+    print(run_dir)
+    return run_dir
