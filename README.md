@@ -40,7 +40,7 @@ Local training defaults to independent CPU MuJoCo environments. Set `sim_backend
 
 ## Cloud
 
-The Modal image installs Python 3.13, uv, pinned upstream sources, MJLab Research, MuJoCo Warp, and this package. Remote training selects batched MJLab MuJoCo Warp physics; the policy, world model, and replay buffer still run on the CPU, with physical observations copied from the simulator each step. The batched environment and training loop passed CPU tests, but CUDA and the Modal image remain untested. GPU throughput claims and large experiments are therefore premature. No cloud job has been launched.
+The Modal image installs Python 3.13, uv, pinned upstream sources, MJLab Research, MuJoCo Warp, and this package. Remote training selects batched MJLab MuJoCo Warp physics and places actor, critic, and world model on the GPU. Replay storage remains on CPU; physical observations and sampled batches cross the device boundary. The batched environment and training loop passed CPU tests, but CUDA and the Modal image remain untested. GPU throughput claims and large experiments are therefore premature. No cloud job has been launched.
 
 ```bash
 uv sync --frozen --extra cloud

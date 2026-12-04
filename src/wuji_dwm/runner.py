@@ -54,6 +54,7 @@ def make_buffer(num_envs, capacity, obs_dim, state_dim):
 
 def evaluate(actor, cfg, seeds=(1000, 1001), max_steps=None):
     scores = []
+    actor_device = next(actor.parameters()).device
     for seed in seeds:
         env = WujiEnv(EnvConfig(**cfg["env"]), seed=seed)
         obs, _ = env.reset()
@@ -63,7 +64,9 @@ def evaluate(actor, cfg, seeds=(1000, 1001), max_steps=None):
         palm = 0
         with torch.no_grad():
             for _ in range(max_steps or round(env.cfg.episode_seconds / env.cfg.control_dt)):
-                action = actor(torch.as_tensor(obs)[None]).squeeze(0).numpy()
+                action = (
+                    actor(torch.as_tensor(obs, device=actor_device)[None]).squeeze(0).cpu().numpy()
+                )
                 obs, _, r, done, trunc, info = env.step(action)
                 reward_sum += r
                 steps += 1
@@ -110,12 +113,20 @@ def train(
         env = MjlabVectorEnv(n, env_cfg, seed, device=cfg.get("sim_device", "cuda:0"))
     else:
         raise ValueError(f"unknown simulation backend {backend}")
+    learner_device = torch.device(
+        cfg.get(
+            "learner_device",
+            "cuda:0" if backend == "mjlab_warp" and env.device.type == "cuda" else "cpu",
+        )
+    )
     obs_np, state_np = env.reset()
     L = StateLayout(delay_steps=env_cfg.delay_steps)
     if state_np.shape[-1] != L.dim:
         raise ValueError(f"state layout {state_np.shape[-1]} != {L.dim}")
-    actor = Actor(env.obs_dim, tuple(cfg.get("actor_hidden", [512, 256, 128])))
-    critic = Critic(env.state_dim, tuple(cfg.get("critic_hidden", [256, 128, 64])))
+    actor = Actor(env.obs_dim, tuple(cfg.get("actor_hidden", [512, 256, 128]))).to(learner_device)
+    critic = Critic(env.state_dim, tuple(cfg.get("critic_hidden", [256, 128, 64]))).to(
+        learner_device
+    )
     dynamics = Dynamics(
         L,
         DifferentiableFingertips(env.reference.model, env.reference.tip_sites),
@@ -124,9 +135,11 @@ def train(
         action_scale=env_cfg.action_scale,
         filter_hz=env_cfg.filter_hz,
         reward_version=env_cfg.reward,
-    )
+    ).to(learner_device)
     wm = WorldModelTrainer(dynamics, cfg.get("wm_lr", 2e-4), cfg.get("grad_clip", 1.0))
-    nominal_tip = torch.as_tensor(env.reference.nominal_tips, dtype=torch.float32)
+    nominal_tip = torch.as_tensor(
+        env.reference.nominal_tips, dtype=torch.float32, device=learner_device
+    )
     bptt = BpttTrainer(
         actor,
         critic,
@@ -134,7 +147,9 @@ def train(
         L,
         nominal_tip,
         nominal_height=env.reference.nominal_height,
-        nominal_q=torch.as_tensor(env.reference.nominal_q, dtype=torch.float32),
+        nominal_q=torch.as_tensor(
+            env.reference.nominal_q, dtype=torch.float32, device=learner_device
+        ),
         task=env_cfg.task,
         version=env_cfg.reward,
         horizon=cfg.get("horizon", 8),
@@ -171,6 +186,8 @@ def train(
         replay._storage = checkpoint["replay_storage"]
         replay._step, replay.num_transitions = checkpoint["replay_step"], checkpoint["replay_count"]
         torch.set_rng_state(checkpoint["torch_rng"])
+        if learner_device.type == "cuda" and checkpoint.get("cuda_rng_states") is not None:
+            torch.cuda.set_rng_state_all(checkpoint["cuda_rng_states"])
         np.random.set_state(checkpoint["numpy_rng"])
         start_iteration = checkpoint["iteration"] + 1
         physical_steps = checkpoint["physical_steps"]
@@ -194,7 +211,7 @@ def train(
             dir=str(run_dir),
             config={"seed": seed, **cfg},
         )
-    limits = torch.as_tensor(env.reference.limits, dtype=torch.float32)
+    limits = torch.as_tensor(env.reference.limits, dtype=torch.float32, device=learner_device)
     max_steps = int(cfg.get("max_physical_steps", 10000))
     max_imagined = int(cfg.get("max_imagined_transitions", 10**12))
     max_iters = int(cfg.get("max_iterations", 100))
@@ -205,8 +222,8 @@ def train(
     for iteration in range(start_iteration, max_iters):
         if physical_steps >= max_steps or time.monotonic() - t0 >= max_seconds:
             break
-        actor.norm.update(torch.as_tensor(obs_np))
-        critic.norm.update(torch.as_tensor(state_np))
+        actor.norm.update(torch.as_tensor(obs_np, device=learner_device))
+        critic.norm.update(torch.as_tensor(state_np, device=learner_device))
         rollout = {key: [] for key in ("obs", "state", "action", "logp", "reward", "done")}
         physical_rewards = []
         component_totals = {}
@@ -223,31 +240,33 @@ def train(
         ):
             if physical_steps + n > max_steps or time.monotonic() - t0 >= max_seconds:
                 break
-            obs_t = torch.as_tensor(obs_np)
-            state_t = torch.as_tensor(state_np)
+            obs_t = torch.as_tensor(obs_np, device=learner_device)
+            state_t = torch.as_tensor(state_np, device=learner_device)
             if method == "ppo" and physical_steps >= cfg.get("warmup_steps", 0):
                 action_t, logp_t = ppo.act(obs_t)
             elif method == "wm" or physical_steps < cfg.get("warmup_steps", 0):
-                action_t = torch.empty(n, 20).uniform_(-0.15, 0.15)
-                logp_t = torch.zeros(n)
+                action_t = torch.empty(n, 20, device=learner_device).uniform_(-0.15, 0.15)
+                logp_t = torch.zeros(n, device=learner_device)
             else:
                 with torch.no_grad():
                     action_t = actor(obs_t)
-                logp_t = torch.zeros(n)
+                logp_t = torch.zeros(n, device=learner_device)
             next_obs, next_state, reward_np, terminated, truncated, infos = env.step(
-                action_t.numpy()
+                action_t.detach().cpu().numpy()
             )
             train_reward = reward_np.copy()
             if method == "ppo" and truncated.any():
                 with torch.no_grad():
-                    bootstrap = critic(torch.as_tensor(next_state[truncated]))
-                train_reward[truncated] += cfg.get("gamma", 0.99) * bootstrap.numpy()
+                    bootstrap = critic(
+                        torch.as_tensor(next_state[truncated], device=learner_device)
+                    )
+                train_reward[truncated] += cfg.get("gamma", 0.99) * bootstrap.cpu().numpy()
             td = TensorDict(
                 dict(
-                    state=state_t,
+                    state=state_t.detach().cpu(),
                     next_state=torch.as_tensor(next_state.copy()),
-                    obs=obs_t,
-                    action=action_t,
+                    obs=obs_t.detach().cpu(),
+                    action=action_t.detach().cpu(),
                     terminated=torch.as_tensor(terminated),
                     truncated=torch.as_tensor(truncated),
                 ),
@@ -261,8 +280,8 @@ def train(
                     state_t,
                     action_t,
                     logp_t,
-                    torch.as_tensor(train_reward),
-                    torch.as_tensor(terminated | truncated),
+                    torch.as_tensor(train_reward, device=learner_device),
+                    torch.as_tensor(terminated | truncated, device=learner_device),
                 ),
             ):
                 rollout[key].append(val)
@@ -277,7 +296,7 @@ def train(
                 velocity_error_total += float(
                     np.linalg.norm(info["velocity"][:2] - commands[j, :2])
                 )
-                action_magnitude_total += float(np.linalg.norm(action_t[j].numpy()))
+                action_magnitude_total += float(np.linalg.norm(action_t[j].detach().cpu().numpy()))
                 completed_episodes += int(terminated[j] or truncated[j])
                 falls += int(terminated[j])
             done_mask = terminated | truncated
@@ -294,10 +313,15 @@ def train(
         if not physical_rewards:
             break
         collection_seconds = time.monotonic() - collect_start
+        cuda_available = torch.cuda.is_available()
+        gpu_free_bytes, gpu_total_bytes = torch.cuda.mem_get_info() if cuda_available else (0, 0)
+        gpu_used_bytes = gpu_total_bytes - gpu_free_bytes
+        peak_torch_gpu_bytes = torch.cuda.max_memory_allocated() if cuda_available else 0
         stats = {
             "iteration": iteration,
             "sim_backend": backend,
             "physics_device": str(env.device) if backend == "mjlab_warp" else "cpu",
+            "learner_device": str(learner_device),
             "physical_steps": physical_steps,
             "evaluation_physical_steps": evaluation_physical_steps,
             "imagined_steps": imagined_steps,
@@ -316,8 +340,10 @@ def train(
             "collection_seconds": collection_seconds,
             "physical_transitions_per_second": len(physical_rewards)
             / max(collection_seconds, 1e-9),
-            "gpu_model": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
-            "peak_gpu_bytes": torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0,
+            "gpu_model": torch.cuda.get_device_name(0) if cuda_available else None,
+            "gpu_memory_used_bytes": gpu_used_bytes,
+            "gpu_memory_total_bytes": gpu_total_bytes,
+            "peak_torch_gpu_bytes": peak_torch_gpu_bytes,
         }
         if method == "ppo" and physical_steps > cfg.get("warmup_steps", 0):
             policy_start = time.monotonic()
@@ -330,7 +356,7 @@ def train(
                     batch["logp"],
                     batch["reward"],
                     batch["done"].float(),
-                    torch.as_tensor(state_np),
+                    torch.as_tensor(state_np, device=learner_device),
                     epochs=cfg.get("ppo_epochs", 5),
                 )
             )
@@ -342,7 +368,12 @@ def train(
                     int(cfg.get("wm_horizon", 1)), int(cfg.get("wm_batch_size", 32))
                 )
                 stats.update(
-                    wm.update(sample["state"], sample["action"], sample["next_state"], limits)
+                    wm.update(
+                        sample["state"].to(learner_device),
+                        sample["action"].to(learner_device),
+                        sample["next_state"].to(learner_device),
+                        limits,
+                    )
                 )
             stats["world_model_optimization_seconds"] = time.monotonic() - wm_start
             if method == "dwm":
@@ -350,7 +381,13 @@ def train(
                 if imagined_steps + expected <= max_imagined:
                     policy_start = time.monotonic()
                     start = replay.sample(1, int(cfg.get("actor_batch_size", 32)))[:, 0]
-                    stats.update(bptt.update(start["state"], start["obs"], limits))
+                    stats.update(
+                        bptt.update(
+                            start["state"].to(learner_device),
+                            start["obs"].to(learner_device),
+                            limits,
+                        )
+                    )
                     imagined_steps += stats["imagined_transitions"]
                     stats["imagined_steps"] = imagined_steps
                     stats["policy_optimization_seconds"] = time.monotonic() - policy_start
@@ -366,8 +403,8 @@ def train(
         memory_limit = cfg.get("max_gpu_memory_gb")
         memory_exceeded = bool(
             memory_limit is not None
-            and torch.cuda.is_available()
-            and torch.cuda.max_memory_allocated() > float(memory_limit) * 1024**3
+            and cuda_available
+            and gpu_used_bytes > float(memory_limit) * 1024**3
         )
         stats["gpu_memory_limit_exceeded"] = memory_exceeded
         with logs.open("a") as out:
@@ -401,6 +438,9 @@ def train(
                     replay_step=replay._step,
                     replay_count=replay.num_transitions,
                     torch_rng=torch.get_rng_state(),
+                    cuda_rng_states=torch.cuda.get_rng_state_all()
+                    if learner_device.type == "cuda"
+                    else None,
                     numpy_rng=np.random.get_state(),
                 ),
                 run_dir / "checkpoint.pt",

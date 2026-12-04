@@ -1,7 +1,8 @@
 """Batched physical WUJI simulation through MJLab and MuJoCo Warp.
 
-Policy and replay tensors are currently transferred to the CPU runner. Physics,
-controller state, observations, and rewards are batched on the simulation device.
+Physics, controller state, observations, and rewards are batched on the simulation
+device. The runner transfers observations to its learner device and keeps replay
+storage on CPU.
 """
 
 from __future__ import annotations

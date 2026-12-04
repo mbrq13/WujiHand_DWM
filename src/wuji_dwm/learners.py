@@ -162,7 +162,7 @@ class PPOTrainer:
         self, actor, critic, lr=3e-4, gamma=0.99, lam=0.95, clip=0.2, entropy=0.005, grad_clip=1.0
     ):
         self.actor, self.critic = actor, critic
-        self.log_std = nn.Parameter(torch.full((20,), -0.7))
+        self.log_std = nn.Parameter(torch.full((20,), -0.7, device=next(actor.parameters()).device))
         self.optimizer = torch.optim.Adam(
             [*actor.parameters(), *critic.parameters(), self.log_std], lr=lr
         )
