@@ -34,17 +34,7 @@ def main() -> dict:
     data.qpos[qidx] = target
     data.ctrl[:] = target
     mujoco.mj_forward(model, data)
-    if data.ncon:
-        raise ValueError("initial pose has ground penetration or self-contact")
-    duration = 4.0
-    for _ in range(round(duration / model.opt.timestep)):
-        mujoco.mj_step(model, data)
-
     ground = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "ground")
-    palm = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "palm_link")
-    distal_ids = [
-        mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"finger{i}_link4") for i in range(1, 6)
-    ]
     pad_geoms = [
         next(
             g
@@ -54,6 +44,20 @@ def main() -> dict:
             == f"finger{i}_tip_link_collision"
         )
         for i in range(1, 6)
+    ]
+    for contact in data.contact:
+        if ground not in (contact.geom1, contact.geom2):
+            raise ValueError("initial pose has self-contact")
+        geom = contact.geom2 if contact.geom1 == ground else contact.geom1
+        if geom not in pad_geoms or contact.dist < -0.0002:
+            raise ValueError("initial pose has non-fingertip or deep ground penetration")
+    duration = 4.0
+    for _ in range(round(duration / model.opt.timestep)):
+        mujoco.mj_step(model, data)
+
+    palm = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "palm_link")
+    distal_ids = [
+        mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"finger{i}_link4") for i in range(1, 6)
     ]
     tips = np.zeros(5, dtype=bool)
     for contact in data.contact:
