@@ -16,6 +16,6 @@ uv run modal run cloud/modal_app.py::video --run-id RUN_ID
 uv run modal volume get wuji-dwm-results RUN_ID/checkpoint.pt outputs/checkpoints/RUN_ID.pt
 ```
 
-These cloud entrypoints are parsed locally but the image has not been built or run on Modal. `--gpu` accepts `L4`, `A10`, or `L40S`. The current remote training runner uses CPU MuJoCo, so do not use it for throughput or cost comparisons. No W&B credentials are required. Cloud workloads are billable and have not been launched.
+These cloud entrypoints are parsed locally but the image has not been built or run on Modal. `warp_benchmark` uses MJLab's MuJoCo Warp simulator; its two-world CPU path was tested locally with `uv run --extra gpu python scripts/mjlab_smoke.py --device cpu --num-envs 2 --steps 20`. `--gpu` accepts `L4`, `A10`, or `L40S`. The current remote training runner uses CPU MuJoCo, so do not use it for throughput or cost comparisons. No W&B credentials are required. Cloud workloads are billable and have not been launched.
 
 For optional W&B logging, create a Modal Secret containing `WANDB_API_KEY`, set local `WUJI_WANDB_SECRET` to that Secret's name before `modal run`, and set `logging_backend: wandb` in the chosen experiment YAML. Without the variable or key, local JSONL logging remains active.

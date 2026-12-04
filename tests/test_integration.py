@@ -1,3 +1,5 @@
+import json
+
 import yaml
 import torch
 
@@ -15,6 +17,11 @@ def test_short_online_dwm_and_resume(tmp_path):
     ck = torch.load(run / "checkpoint.pt", weights_only=False)
     assert ck["physical_steps"] == 16
     assert ck["imagined_steps"] > 0
+    metrics = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+    assert metrics[-1]["physical_steps"] == 16
+    assert metrics[-1]["evaluation_physical_steps"] > 0
+    assert "fingertip_contacts_mean" in metrics[-1]
+    assert "tracking" in metrics[-1]["reward_components_mean"]
     c["max_physical_steps"] = 24
     # Resuming with a changed budget requires an identical config snapshot.
     # Continue the same run after changing only the saved and supplied cap.

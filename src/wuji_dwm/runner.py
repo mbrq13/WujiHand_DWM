@@ -79,6 +79,7 @@ def evaluate(actor, cfg, seeds=(1000, 1001), max_steps=None):
                 forward_distance=distance,
                 palm_contact_rate=palm / steps,
                 fell=bool(done),
+                physical_steps=steps,
             )
         )
     return scores
@@ -155,11 +156,12 @@ def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoin
         start_iteration = checkpoint["iteration"] + 1
         physical_steps = checkpoint["physical_steps"]
         imagined_steps = checkpoint["imagined_steps"]
+        evaluation_physical_steps = checkpoint.get("evaluation_physical_steps", 0)
     else:
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8]
         run_dir = root / run_id
         run_dir.mkdir(parents=True, exist_ok=False)
-        start_iteration = physical_steps = imagined_steps = 0
+        start_iteration = physical_steps = imagined_steps = evaluation_physical_steps = 0
     (run_dir / "config.json").write_text(json.dumps(dict(config=cfg, seed=seed), indent=2))
     logs = run_dir / "metrics.jsonl"
     wandb_run = None
@@ -188,6 +190,14 @@ def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoin
         critic.norm.update(torch.as_tensor(state_np))
         rollout = {key: [] for key in ("obs", "state", "action", "logp", "reward", "done")}
         physical_rewards = []
+        component_totals = {}
+        fingertip_contact_total = 0.0
+        palm_contact_total = 0
+        forward_velocity_total = 0.0
+        velocity_error_total = 0.0
+        action_magnitude_total = 0.0
+        completed_episodes = 0
+        falls = 0
         collect_start = time.monotonic()
         for _ in range(
             min(int(cfg.get("rollout_steps", 24)), max(1, (max_steps - physical_steps) // n))
@@ -205,7 +215,9 @@ def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoin
                 with torch.no_grad():
                     action_t = actor(obs_t)
                 logp_t = torch.zeros(n)
-            next_obs, next_state, reward_np, terminated, truncated, _ = env.step(action_t.numpy())
+            next_obs, next_state, reward_np, terminated, truncated, infos = env.step(
+                action_t.numpy()
+            )
             train_reward = reward_np.copy()
             if method == "ppo" and truncated.any():
                 with torch.no_grad():
@@ -236,6 +248,18 @@ def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoin
             ):
                 rollout[key].append(val)
             physical_rewards.extend(reward_np.tolist())
+            for j, info in enumerate(infos):
+                for name, value in info["components"].items():
+                    component_totals[name] = component_totals.get(name, 0.0) + float(value)
+                fingertip_contact_total += float(np.sum(info["contacts"]))
+                palm_contact_total += int(info["palm_contact"])
+                forward_velocity_total += float(info["velocity"][0])
+                velocity_error_total += float(
+                    np.linalg.norm(info["velocity"][:2] - env.envs[j].command[:2])
+                )
+                action_magnitude_total += float(np.linalg.norm(action_t[j].numpy()))
+                completed_episodes += int(terminated[j] or truncated[j])
+                falls += int(terminated[j])
             for j, (term, trunc) in enumerate(zip(terminated, truncated, strict=True)):
                 if term or trunc:
                     next_obs[j], next_state[j] = env.envs[j].reset()
@@ -249,8 +273,19 @@ def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoin
         stats = {
             "iteration": iteration,
             "physical_steps": physical_steps,
+            "evaluation_physical_steps": evaluation_physical_steps,
             "imagined_steps": imagined_steps,
             "physical_reward_mean": float(np.mean(physical_rewards)),
+            "reward_components_mean": {
+                key: value / len(physical_rewards) for key, value in component_totals.items()
+            },
+            "fingertip_contacts_mean": fingertip_contact_total / len(physical_rewards),
+            "palm_contact_rate": palm_contact_total / len(physical_rewards),
+            "forward_velocity_mean": forward_velocity_total / len(physical_rewards),
+            "velocity_tracking_error_mean": velocity_error_total / len(physical_rewards),
+            "action_magnitude_mean": action_magnitude_total / len(physical_rewards),
+            "completed_episodes": completed_episodes,
+            "falls": falls,
             "wall_seconds": time.monotonic() - t0,
             "collection_seconds": collection_seconds,
             "physical_transitions_per_second": len(physical_rewards)
@@ -296,6 +331,8 @@ def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoin
         if iteration % int(cfg.get("evaluation_interval", 10)) == 0:
             eval_start = time.monotonic()
             stats["evaluation"] = evaluate(actor, cfg, seeds=(1000, 1001), max_steps=100)
+            evaluation_physical_steps += sum(x["physical_steps"] for x in stats["evaluation"])
+            stats["evaluation_physical_steps"] = evaluation_physical_steps
             stats["evaluation_seconds"] = time.monotonic() - eval_start
         hourly_rate = cfg.get("gpu_hourly_rate_usd") or os.environ.get("WUJI_GPU_HOURLY_RATE")
         if hourly_rate is not None:
@@ -324,6 +361,7 @@ def train(config_name="smoke", seed=42, resume=None, result_root=None, checkpoin
                     seed=seed,
                     iteration=iteration,
                     physical_steps=physical_steps,
+                    evaluation_physical_steps=evaluation_physical_steps,
                     imagined_steps=imagined_steps,
                     actor=actor.state_dict(),
                     critic=critic.state_dict(),

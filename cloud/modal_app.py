@@ -95,31 +95,12 @@ def _benchmark(num_envs: int = 2, steps: int = 100):
 
 @app.function(image=image, timeout=1800, gpu="L4")
 def _warp_benchmark(num_envs: int = 512, steps: int = 100):
-    import time
-    import mujoco
-    import mujoco_warp as mjwarp
-    import warp as wp
+    import sys
 
-    wp.init()
-    wp.set_device("cuda")
-    model = mujoco.MjModel.from_xml_path("/app/outputs/assets/wuji_right_locomotion.xml")
-    data = mujoco.MjData(model)
-    wm = mjwarp.put_model(model)
-    wd = mjwarp.put_data(model, data, nworld=num_envs, nconmax=128 * num_envs, njmax=512 * num_envs)
-    mjwarp.step(wm, wd)
-    wp.synchronize_device()
-    start = time.perf_counter()
-    for _ in range(steps):
-        mjwarp.step(wm, wd)
-    wp.synchronize_device()
-    elapsed = time.perf_counter() - start
-    return {
-        "backend": "mujoco_warp",
-        "worlds": num_envs,
-        "physics_steps": steps,
-        "physics_steps_per_second": num_envs * steps / elapsed,
-        "seconds": elapsed,
-    }
+    sys.path.insert(0, "/app/scripts")
+    from mjlab_smoke import run
+
+    return run(num_envs, steps, "cuda:0")
 
 
 @app.function(image=image, timeout=10800, volumes={"/results": volume}, gpu="L4",

@@ -23,6 +23,7 @@ The MJLab Research and MuJoCo Warp dependencies are available with `uv sync --fr
 uv run wuji-dwm smoke --steps 100
 uv run python scripts/view_hand.py
 uv run wuji-dwm benchmark --steps 1000
+uv run --extra gpu python scripts/mjlab_smoke.py --device cpu --num-envs 2 --steps 20
 uv run wuji-dwm train --config smoke --seed 42
 uv run wuji-dwm train --config forward_dwm --seed 42
 uv run wuji-dwm train --config forward_ppo --seed 42
@@ -39,7 +40,7 @@ Local training uses independent CPU MuJoCo environments. The nominal standing po
 
 ## Cloud
 
-The Modal image installs Python 3.13, uv, pinned upstream sources, MJLab Research, MuJoCo Warp, and this package. The generated model has compiled and stepped in MuJoCo Warp on the local CPU (`uv run --extra gpu python scripts/warp_smoke.py --device cpu`). The current training runner still uses CPU MuJoCo, including on a GPU container. GPU throughput claims and large experiments are therefore premature. No cloud job has been launched.
+The Modal image installs Python 3.13, uv, pinned upstream sources, MJLab Research, MuJoCo Warp, and this package. The generated model has compiled and stepped in batched MJLab MuJoCo Warp on the local CPU. The current training runner still uses CPU MuJoCo, including on a GPU container. GPU throughput claims and large experiments are therefore premature. No cloud job has been launched.
 
 ```bash
 uv sync --frozen --extra cloud
