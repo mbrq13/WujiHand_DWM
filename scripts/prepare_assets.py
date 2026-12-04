@@ -20,6 +20,27 @@ def main() -> Path:
     # MuJoCo Warp does not support the source scene's RK4 integrator.
     # Use Euler for both the CPU and batched physical backends.
     option.set("integrator", "Euler")
+    asset = root.find("asset")
+    ET.SubElement(
+        asset,
+        "texture",
+        name="stance_floor_checker",
+        type="2d",
+        builtin="checker",
+        rgb1="0.42 0.52 0.40",
+        rgb2="0.68 0.76 0.64",
+        width="256",
+        height="256",
+    )
+    ET.SubElement(
+        asset,
+        "material",
+        name="stance_floor_material",
+        texture="stance_floor_checker",
+        texrepeat="25 25",
+        texuniform="true",
+        reflectance="0",
+    )
     world = root.find("worldbody")
     ET.SubElement(
         world,
@@ -28,7 +49,7 @@ def main() -> Path:
         type="plane",
         size="10 10 0.05",
         pos="0 0 0",
-        rgba="0.3 0.35 0.4 1",
+        material="stance_floor_material",
         friction="0.88 0.005 0.0001",
     )
     palm = world.find("body")

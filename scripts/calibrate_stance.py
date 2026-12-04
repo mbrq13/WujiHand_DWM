@@ -26,6 +26,10 @@ def main() -> dict:
     target = np.asarray(stance["joint_positions_rad"], dtype=np.float64)
     if target.shape != (20,):
         raise ValueError("stance requires twenty joint targets")
+    support_fingers = set(stance.get("support_fingers", [1, 2, 3, 4, 5]))
+    lifted_fingers = set(stance.get("lifted_fingers", []))
+    if support_fingers | lifted_fingers != set(range(1, 6)) or support_fingers & lifted_fingers:
+        raise ValueError("support and lifted fingers must partition fingers 1-5")
     mujoco.mj_resetData(model, data)
     data.qpos[qidx] = target
     data.ctrl[:] = target
@@ -60,8 +64,9 @@ def main() -> dict:
         if body == palm or geom not in pad_geoms:
             raise ValueError("settled stance uses a non-fingertip ground contact")
         tips[pad_geoms.index(geom)] = True
-    if not tips.all():
-        raise ValueError(f"settled stance has {int(tips.sum())} of five fingertip contacts")
+    expected = np.array([i in support_fingers for i in range(1, 6)])
+    if not np.array_equal(tips, expected):
+        raise ValueError(f"settled stance contacts {tips.tolist()}, expected {expected.tolist()}")
 
     root_quat = data.qpos[3:7].copy()
     centroid = data.xpos[distal_ids[1:]].mean(axis=0) - data.xpos[palm]
@@ -73,6 +78,10 @@ def main() -> dict:
     tip_sites = [
         mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, f"finger{i}_tip") for i in range(1, 6)
     ]
+    min_lifted_height = float(stance.get("min_lifted_tip_height_m", 0.0))
+    for finger in lifted_fingers:
+        if data.site_xpos[tip_sites[finger - 1], 2] < min_lifted_height:
+            raise ValueError(f"lifted finger {finger} is too close to the ground")
     nominal_tips = [
         quat_rotate_inverse(control_quat, data.site_xpos[site] - data.xpos[palm]).tolist()
         for site in tip_sites
@@ -87,7 +96,7 @@ def main() -> dict:
         nominal_tip_positions_v_m=nominal_tips,
     )
     STANCE_PATH.write_text(json.dumps(stance, indent=2) + "\n")
-    print(f"saved five-tip stance calibration to {STANCE_PATH}")
+    print(f"saved {len(support_fingers)}-tip stance calibration to {STANCE_PATH}")
     return stance
 
 

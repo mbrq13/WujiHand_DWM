@@ -30,10 +30,10 @@ def main():
     with mujoco.viewer.launch_passive(env.model, env.data, key_callback=key) as viewer:
         with viewer.lock():
             viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-            viewer.cam.lookat[:] = [0.0, 0.05, 0.065]
-            viewer.cam.distance = 0.32
-            viewer.cam.azimuth = 180
-            viewer.cam.elevation = -18
+            viewer.cam.lookat[:] = [0.0, 0.0, 0.09]
+            viewer.cam.distance = 0.36
+            viewer.cam.azimuth = 0
+            viewer.cam.elevation = -15
         while viewer.is_running():
             started = time.monotonic()
             if flags["reset"]:
