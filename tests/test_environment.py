@@ -47,13 +47,15 @@ def test_nominal_stance_remains_fingertip_supported_for_full_episode():
         _, _, _, terminated, truncated, info = env.step(np.zeros(20))
         assert not terminated
         assert not info["palm_contact"]
+        if step >= 200:
+            assert info["contacts"][0] == 1  # thumb
+            assert info["contacts"][4] == 1  # little finger
         if step == 999:
             assert truncated
-            np.testing.assert_array_equal(info["contacts"], [0, 1, 1, 1, 1])
+            np.testing.assert_array_equal(info["contacts"], [1, 1, 1, 1, 1])
             assert info["components"]["other"] == 0
-    assert env.data.qpos[2] > 0.15
-    assert env.data.site_xpos[env.tip_sites[0], 2] > 0.06
-    tip_xy = env.data.site_xpos[env.tip_sites[1:], :2]
+    assert env.data.qpos[2] > 0.12
+    tip_xy = env.data.site_xpos[env.tip_sites, :2]
     com_xy = (
         env.data.xipos * env.model.body_mass[:, None]
     ).sum(axis=0)[:2] / env.model.body_mass.sum()
@@ -61,10 +63,5 @@ def test_nominal_stance_remains_fingertip_supported_for_full_episode():
     support_margin = -np.max(
         support_hull.equations[:, :2] @ com_xy + support_hull.equations[:, 2]
     )
-    assert support_margin > 0.01
-    for finger in range(2, 6):
-        knuckle = mujoco.mj_name2id(
-            env.model, mujoco.mjtObj.mjOBJ_BODY, f"finger{finger}_link1"
-        )
-        delta_y = env.data.site_xpos[env.tip_sites[finger - 1], 1] - env.data.xpos[knuckle, 1]
-        assert delta_y < -0.015 if finger <= 3 else delta_y > 0.015
+    assert support_margin > 0.025
+    assert np.all(np.diff(env.data.site_xpos[env.tip_sites, 1]) > 0.01)

@@ -1,4 +1,4 @@
-"""Interactive WUJI viewer: R reset, SPACE pause, N toggle random actions."""
+"""Interactive WUJI viewer: R reset, SPACE pause, N random, V camera view."""
 
 import argparse
 import time
@@ -16,7 +16,7 @@ def main():
     a = p.parse_args()
     env = WujiEnv(EnvConfig(task="standing", episode_seconds=3600.0))
     env.reset()
-    flags = {"reset": False, "paused": False, "random": False}
+    flags = {"reset": False, "paused": False, "random": False, "side": False, "view_changed": False}
     last_report = time.monotonic()
 
     def key(code):
@@ -26,6 +26,9 @@ def main():
             flags["paused"] = not flags["paused"]
         elif code in (ord("N"), ord("n")):
             flags["random"] = not flags["random"]
+        elif code in (ord("V"), ord("v")):
+            flags["side"] = not flags["side"]
+            flags["view_changed"] = True
 
     with mujoco.viewer.launch_passive(env.model, env.data, key_callback=key) as viewer:
         with viewer.lock():
@@ -36,6 +39,11 @@ def main():
             viewer.cam.elevation = -15
         while viewer.is_running():
             started = time.monotonic()
+            if flags["view_changed"]:
+                with viewer.lock():
+                    viewer.cam.azimuth = 90 if flags["side"] else 0
+                print("side view" if flags["side"] else "front view", flush=True)
+                flags["view_changed"] = False
             if flags["reset"]:
                 env.reset()
                 flags["reset"] = False
@@ -45,11 +53,12 @@ def main():
                 if done or trunc:
                     env.reset()
             if time.monotonic() - last_report > 1.0:
+                contacts = env._contact()[0]
                 print(
-                    "targets",
-                    np.round(env.target, 2).tolist(),
-                    "palm_quat",
-                    np.round(env.data.qpos[3:7], 3).tolist(),
+                    f"contacts {int(contacts.sum())}/5 "
+                    f"(thumb={int(contacts[0])}, little={int(contacts[4])}), "
+                    f"palm_z={env.data.qpos[2]:.3f} m; "
+                    f"targets={np.round(env.target, 2).tolist()}",
                 )
                 last_report = time.monotonic()
             with viewer.lock():
