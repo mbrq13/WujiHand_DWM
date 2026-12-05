@@ -1,0 +1,32 @@
+# One bounded H100 run to test online DWM learning with the hand-specific reward.
+method: dwm
+num_envs: 64
+env:
+  task: forward
+  reward: v2
+  episode_seconds: 20.0
+  domain_randomization: false
+actor_hidden: [512, 256, 128]
+critic_hidden: [256, 128, 64]
+model_hidden: [512, 512, 256]
+replay_capacity: 512
+warmup_steps: 4096
+warmup_action_limit: 0.35
+exploration_std: 0.1
+wm_batch_size: 128
+actor_batch_size: 128
+wm_batches: 4
+wm_horizon: 4
+horizon: 8
+rollout_steps: 24
+max_physical_steps: 5000000
+max_iterations: 10000
+max_runtime_seconds: 1650
+evaluation_interval: 10
+checkpoint_interval: 10
+gamma: 0.99
+lam: 0.95
+grad_clip: 1.0
+max_imagined_transitions: 1000000000
+logging_backend: local
+max_gpu_memory_gb: 60

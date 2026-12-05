@@ -1,6 +1,7 @@
 import numpy as np
 import torch
 import mujoco
+import math
 from tensordict import TensorDict
 
 from wuji_dwm.env import EnvConfig, WujiEnv
@@ -8,7 +9,7 @@ from wuji_dwm.learners import BpttTrainer, WorldModelTrainer
 from wuji_dwm.models import Actor, Critic, Dynamics, StateLayout, actor_frame
 from wuji_dwm.kinematics import DifferentiableFingertips
 from wuji_dwm.replay_buffer import FieldSpec, ReplayBuffer
-from wuji_dwm.reward import reward
+from wuji_dwm.reward import reward, termination_probability
 
 
 def setup_models():
@@ -156,6 +157,86 @@ def test_v2_temporal_reward_state_has_gradients():
     assert predicted[..., layout.phase].item() > 0
     assert torch.isfinite(r).all()
     assert torch.autograd.grad(r.sum(), action)[0].abs().sum() > 0
+
+
+def test_v2_contact_history_restarts_at_each_step_cycle():
+    env = WujiEnv(EnvConfig(reward="v2"))
+    env.phase = 2 * math.pi - 0.001
+    env.had_contact[:] = 1
+    state = torch.tensor(env.state())[None]
+    model = Dynamics(
+        StateLayout(), DifferentiableFingertips(env.model, env.tip_sites), (32, 32),
+        reward_version="v2"
+    )
+    predicted = model(state, torch.zeros(1, 20))
+    layout = StateLayout()
+    torch.testing.assert_close(
+        predicted[..., layout.had_contact], predicted[..., layout.contact]
+    )
+    _, _, _, _, _, info = env.step(np.zeros(20))
+    np.testing.assert_array_equal(env.had_contact, info["contacts"])
+
+
+def test_v2_airborne_direction_penalty_does_not_need_prior_contact():
+    env = WujiEnv(EnvConfig(reward="v2"))
+    layout = StateLayout()
+    state = torch.tensor(env.state())[None]
+    next_state = state.clone()
+    state[..., layout.tip] = 0
+    next_state[..., layout.tip] = 0
+    next_state[..., layout.tip.start] = -0.01
+    next_state[..., layout.contact] = 0
+    next_state[..., layout.had_contact] = 0
+    _, terms = reward(
+        state, next_state, torch.zeros(1, 20), layout,
+        torch.tensor(env.nominal_tips, dtype=torch.float32), version="v2"
+    )
+    assert terms["direction"].item() < -0.1
+    assert terms["lift"].item() == 0
+
+
+def test_imagined_reward_uses_physical_forbidden_contacts_and_progress():
+    env = WujiEnv(EnvConfig(progress_weight=1.0))
+    layout = StateLayout()
+    state = torch.tensor(env.state())[None]
+    env.data.qpos[2] = 0.12
+    env.data.qvel[0] = -0.05
+    mujoco.mj_forward(env.model, env.data)
+    next_state = torch.tensor(env.state())[None]
+    assert next_state[..., layout.other_contact].item() == 1
+    assert next_state[..., layout.palm_contact].item() == 0
+    _, physical, _, _ = env._reward(np.zeros(20), env._tip_v())
+    _, imagined = reward(
+        state, next_state, torch.zeros(1, 20), layout,
+        torch.tensor(env.nominal_tips, dtype=torch.float32),
+        limits=torch.tensor(env.limits, dtype=torch.float32),
+        control_offset=torch.tensor(env.control_offset, dtype=torch.float32),
+        progress_weight=1.0,
+    )
+    for name in ("tracking", "progress", "palm", "other"):
+        np.testing.assert_allclose(imagined[name].item(), physical[name], atol=1e-5)
+    assert imagined["progress"].item() < 0
+    assert imagined["other"].item() == -1
+
+    env.data.qpos[2] = 0.06
+    mujoco.mj_forward(env.model, env.data)
+    palm_state = torch.tensor(env.state())[None]
+    assert palm_state[..., layout.palm_contact].item() == 1
+    assert termination_probability(palm_state, layout).item() == 1
+
+
+def test_forbidden_contact_reward_has_actor_gradient():
+    env = WujiEnv()
+    layout = StateLayout()
+    state = torch.tensor(env.state())[None]
+    next_state = state.clone().requires_grad_()
+    score, _ = reward(
+        state, next_state, torch.zeros(1, 20), layout,
+        torch.tensor(env.nominal_tips, dtype=torch.float32),
+    )
+    gradient = torch.autograd.grad(score.sum(), next_state)[0]
+    assert gradient[..., layout.palm_contact].item() < 0
+    assert gradient[..., layout.other_contact].item() < 0
 
 
 def test_replay_does_not_cross_episode_boundary():

@@ -28,6 +28,8 @@ class EnvConfig:
     filter_hz: float = 3.0
     delay_steps: int = 1
     command: tuple[float, float, float] = (0.05, 0.0, 0.0)
+    lift_weight: float = 6.25
+    progress_weight: float = 0.0
     history: int = 8
     domain_randomization: bool = False
     friction_range: tuple[float, float] = (0.3, 1.3)
@@ -136,6 +138,7 @@ class WujiEnv:
             + 15
             + 5
             + 2
+            + 2
         )
 
     def _contact(self):
@@ -232,6 +235,7 @@ class WujiEnv:
         return self.history.reshape(-1).astype(np.float32).copy()
 
     def state(self):
+        contact, palm, other = self._contact()
         return np.concatenate(
             [
                 self.data.qpos,
@@ -245,7 +249,8 @@ class WujiEnv:
                 self.lift_ema.reshape(-1),
                 self.had_contact,
                 self._tip_local().reshape(-1),
-                self._contact()[0],
+                contact,
+                [float(palm), float(other)],
                 [self.friction_scale, self.gain_scale],
             ]
         ).astype(np.float32)
@@ -258,6 +263,12 @@ class WujiEnv:
         tips = self._tip_v()
         contact, palm, other = self._contact()
         tracking = math.exp(-np.sum((local_v[:2] - self.command[:2]) ** 2) / 0.1**2)
+        speed = np.linalg.norm(self.command[:2])
+        progress = (
+            self.cfg.progress_weight
+            * math.tanh(float(np.dot(local_v[:2], self.command[:2])) / (max(speed, 1e-8) * 0.1))
+            if speed >= 0.02 else 0.0
+        )
         yaw = math.exp(-((local_w[2] - self.command[2]) ** 2) / 0.225**2)
         tilt = -np.sum(gravity[:2] ** 2)
         footprint = -30 * np.sum((tips - self.nominal_tips) ** 2 * [0.25, 1.0, 1.0])
@@ -271,6 +282,7 @@ class WujiEnv:
         effort = -2.5e-5 * np.sum(self.data.qfrc_actuator**2)
         components = dict(
             tracking=tracking,
+            progress=progress,
             yaw=0.5 * yaw,
             tilt=tilt,
             footprint=footprint,
@@ -284,28 +296,35 @@ class WujiEnv:
         )
         if self.cfg.task == "standing":
             components["tracking"] = 0.0
+            components["progress"] = 0.0
             components["yaw"] = 0.0
             components["height"] = -10 * (self.data.qpos[2] - self.nominal_height) ** 2
         elif self.cfg.task == "recovery":
+            components["progress"] = 0.0
             components["height"] = -5 * (self.data.qpos[2] - self.nominal_height) ** 2
         if self.cfg.reward == "v2":
-            speed = np.linalg.norm(self.command[:2])
             frequency = np.clip(1 + (speed - 0.02) / 0.14 * 2.5, 1, 3.5)
-            self.phase = (self.phase + 2 * np.pi * frequency * self.cfg.control_dt) % (2 * np.pi)
+            next_phase = self.phase + 2 * np.pi * frequency * self.cfg.control_dt
+            wrapped = next_phase >= 2 * np.pi
+            self.phase = next_phase % (2 * np.pi)
             tip_v = (tips - old_tip) / self.cfg.control_dt
             alpha = self.cfg.control_dt / (self.cfg.control_dt + 0.3)
             wave = np.stack(
                 [np.cos(self.phase) * tip_v[:, 2], -np.sin(self.phase) * tip_v[:, 2]], -1
             )
             self.lift_ema = (1 - alpha) * self.lift_ema + alpha * wave
-            self.had_contact = np.maximum(self.had_contact, contact)
+            self.had_contact = np.maximum(
+                np.zeros_like(self.had_contact) if wrapped else self.had_contact, contact
+            )
             amp = np.linalg.norm(self.lift_ema, axis=-1)
             smoothstep = np.clip((amp - 0.005) / 0.010, 0, 1)
             smoothstep = smoothstep**2 * (3 - 2 * smoothstep)
-            gate = (1 - contact) * self.had_contact * (speed >= 0.02)
-            components["lift"] = 6.25 * np.sum(gate * smoothstep)
+            swing_gate = (1 - contact) * (speed >= 0.02)
+            components["lift"] = self.cfg.lift_weight * np.sum(
+                swing_gate * self.had_contact * smoothstep
+            )
             direction = np.sum(tip_v[:, :2] * self.command[None, :2], axis=-1) / max(speed, 1e-8)
-            components["direction"] = -0.5 * np.sum(gate * np.maximum(-direction, 0))
+            components["direction"] = -0.5 * np.sum(swing_gate * np.maximum(-direction, 0))
             components["vertical_velocity"] = -2 * local_v[2] ** 2
             components["roll_pitch_rate"] = -0.05 * np.sum(local_w[:2] ** 2)
         return self.cfg.control_dt * sum(components.values()), components, contact, palm
@@ -350,6 +369,7 @@ class WujiEnv:
             contacts=contacts,
             palm_contact=palm,
             velocity=self.data.qvel[:3].copy(),
+            control_velocity=quat_rotate_inverse(q, self.data.qvel[:3]),
             position=self.data.qpos[:3].copy(),
         )
         return self.observation(), self.state(), float(reward), terminated, truncated, info

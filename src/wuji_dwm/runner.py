@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+import mujoco
 import torch
 from tensordict import TensorDict
 
@@ -52,16 +53,55 @@ def make_buffer(num_envs, capacity, obs_dim, state_dim):
     return ReplayBuffer(schema, capacity, num_envs)
 
 
-def evaluate(actor, cfg, seeds=(1000, 1001), max_steps=None):
+def lift_weight_for_steps(cfg, physical_steps, num_envs):
+    """Geometric 6.25-to-0.625 style curriculum measured per environment."""
+    initial = float(cfg["env"].get("lift_weight", 6.25))
+    if "lift_weight_final" not in cfg:
+        return initial
+    final = float(cfg["lift_weight_final"])
+    start = float(cfg.get("lift_decay_start_per_env", 18000))
+    duration = float(cfg.get("lift_decay_duration_per_env", 36000))
+    if initial <= 0 or final <= 0 or start < 0 or duration <= 0:
+        raise ValueError("invalid lift curriculum parameters")
+    fraction = max(0.0, min(1.0, (physical_steps / num_envs - start) / duration))
+    return initial * (final / initial) ** fraction
+
+
+def evaluate(actor, cfg, seeds=(1000, 1001), max_steps=None, varied=False):
     scores = []
     actor_device = next(actor.parameters()).device
     for seed in seeds:
         env = WujiEnv(EnvConfig(**cfg["env"]), seed=seed)
         obs, _ = env.reset()
+        if varied:
+            rng = np.random.default_rng(seed)
+            env.command[0] = rng.uniform(0.03, 0.07)
+            for _ in range(10):
+                joints = np.clip(
+                    env.nominal_q + rng.normal(0.0, 0.01, size=20),
+                    env.limits[:, 0], env.limits[:, 1],
+                )
+                env.data.qpos[env.qidx] = joints
+                env.target = joints.copy()
+                env.filtered = joints.copy()
+                env.delay[:] = joints
+                env.data.ctrl[:] = joints
+                mujoco.mj_forward(env.model, env.data)
+                contacts, palm_contact, other_contact = env._contact()
+                if contacts.sum() >= 3 and not palm_contact and not other_contact:
+                    break
+            else:
+                raise RuntimeError("could not sample a valid perturbed claw stance")
+            env.data.qvel[:2] = rng.normal(0.0, 0.02, size=2)
+            env.data.qvel[3:6] = rng.normal(0.0, 0.05, size=3)
+            env.history = np.tile(env._frame(), (env.cfg.history, 1))
+            obs = env.observation()
         reward_sum = 0.0
         steps = 0
         distance = 0.0
         palm = 0
+        command_velocity_sum = 0.0
+        first_position = env.data.qpos[:3].copy()
         with torch.no_grad():
             for _ in range(max_steps or round(env.cfg.episode_seconds / env.cfg.control_dt)):
                 action = (
@@ -71,7 +111,8 @@ def evaluate(actor, cfg, seeds=(1000, 1001), max_steps=None):
                 reward_sum += r
                 steps += 1
                 palm += int(info["palm_contact"])
-                distance = float(info["position"][0])
+                command_velocity_sum += float(info["control_velocity"][0])
+                distance = float(info["position"][0] - first_position[0])
                 if done or trunc:
                     break
         scores.append(
@@ -80,6 +121,9 @@ def evaluate(actor, cfg, seeds=(1000, 1001), max_steps=None):
                 return_=reward_sum,
                 steps=steps,
                 forward_distance=distance,
+                command_forward_velocity=command_velocity_sum / steps,
+                command_forward=float(env.command[0]),
+                varied=varied,
                 palm_contact_rate=palm / steps,
                 fell=bool(done),
                 physical_steps=steps,
@@ -136,7 +180,12 @@ def train(
         filter_hz=env_cfg.filter_hz,
         reward_version=env_cfg.reward,
     ).to(learner_device)
-    wm = WorldModelTrainer(dynamics, cfg.get("wm_lr", 2e-4), cfg.get("grad_clip", 1.0))
+    wm = WorldModelTrainer(
+        dynamics,
+        cfg.get("wm_lr", 2e-4),
+        cfg.get("grad_clip", 1.0),
+        cfg.get("wm_loss_weights"),
+    )
     nominal_tip = torch.as_tensor(
         env.reference.nominal_tips, dtype=torch.float32, device=learner_device
     )
@@ -155,6 +204,8 @@ def train(
         ),
         task=env_cfg.task,
         version=env_cfg.reward,
+        lift_weight=env_cfg.lift_weight,
+        progress_weight=env_cfg.progress_weight,
         horizon=cfg.get("horizon", 8),
         gamma=cfg.get("gamma", 0.99),
         lam=cfg.get("lam", 0.95),
@@ -222,9 +273,45 @@ def train(
     method = cfg["method"]
     if method not in {"dwm", "ppo", "wm"}:
         raise ValueError(f"unknown method {method}")
+
+    def save_checkpoint(iteration):
+        atomic_save(
+            dict(
+                config=cfg,
+                seed=seed,
+                iteration=iteration,
+                physical_steps=physical_steps,
+                evaluation_physical_steps=evaluation_physical_steps,
+                imagined_steps=imagined_steps,
+                actor=actor.state_dict(),
+                critic=critic.state_dict(),
+                dynamics=dynamics.state_dict(),
+                wm_optimizer=wm.optimizer.state_dict(),
+                actor_optimizer=bptt.actor_optimizer.state_dict(),
+                critic_optimizer=bptt.critic_optimizer.state_dict(),
+                ppo_optimizer=ppo.optimizer.state_dict(),
+                ppo_log_std=ppo.log_std.detach(),
+                replay_storage=replay._storage,
+                replay_step=replay._step,
+                replay_count=replay.num_transitions,
+                torch_rng=torch.get_rng_state(),
+                cuda_rng_states=torch.cuda.get_rng_state_all()
+                if learner_device.type == "cuda"
+                else None,
+                numpy_rng=np.random.get_state(),
+            ),
+            run_dir / "checkpoint.pt",
+        )
+        if checkpoint_callback is not None:
+            checkpoint_callback()
+
+    last_iteration = last_checkpoint_iteration = start_iteration - 1
     for iteration in range(start_iteration, max_iters):
         if physical_steps >= max_steps or time.monotonic() - t0 >= max_seconds:
             break
+        lift_weight = lift_weight_for_steps(cfg, physical_steps, n)
+        env_cfg.lift_weight = lift_weight
+        bptt.lift_weight = lift_weight
         actor.norm.update(torch.as_tensor(obs_np, device=learner_device))
         critic.norm.update(torch.as_tensor(state_np, device=learner_device))
         rollout = {key: [] for key in ("obs", "state", "action", "logp", "reward", "done")}
@@ -233,6 +320,7 @@ def train(
         fingertip_contact_total = 0.0
         palm_contact_total = 0
         forward_velocity_total = 0.0
+        command_forward_velocity_total = 0.0
         velocity_error_total = 0.0
         action_magnitude_total = 0.0
         completed_episodes = 0
@@ -248,11 +336,21 @@ def train(
             if method == "ppo" and physical_steps >= cfg.get("warmup_steps", 0):
                 action_t, logp_t = ppo.act(obs_t)
             elif method == "wm" or physical_steps < cfg.get("warmup_steps", 0):
-                action_t = torch.empty(n, 20, device=learner_device).uniform_(-0.15, 0.15)
+                warmup_limit = float(cfg.get("warmup_action_limit", 0.15))
+                action_t = torch.empty(n, 20, device=learner_device).uniform_(
+                    -warmup_limit, warmup_limit
+                )
                 logp_t = torch.zeros(n, device=learner_device)
             else:
                 with torch.no_grad():
                     action_t = actor(obs_t)
+                    if method == "dwm" and cfg.get("exploration_std", 0) > 0:
+                        action_t = torch.clamp(
+                            action_t
+                            + torch.randn_like(action_t) * float(cfg["exploration_std"]),
+                            -1,
+                            1,
+                        )
                 logp_t = torch.zeros(n, device=learner_device)
             next_obs, next_state, reward_np, terminated, truncated, infos = env.step(
                 action_t.detach().cpu().numpy()
@@ -296,8 +394,9 @@ def train(
                 fingertip_contact_total += float(np.sum(info["contacts"]))
                 palm_contact_total += int(info["palm_contact"])
                 forward_velocity_total += float(info["velocity"][0])
+                command_forward_velocity_total += float(info["control_velocity"][0])
                 velocity_error_total += float(
-                    np.linalg.norm(info["velocity"][:2] - commands[j, :2])
+                    np.linalg.norm(info["control_velocity"][:2] - commands[j, :2])
                 )
                 action_magnitude_total += float(np.linalg.norm(action_t[j].detach().cpu().numpy()))
                 completed_episodes += int(terminated[j] or truncated[j])
@@ -326,6 +425,7 @@ def train(
             "physics_device": str(env.device) if backend == "mjlab_warp" else "cpu",
             "learner_device": str(learner_device),
             "physical_steps": physical_steps,
+            "lift_weight": lift_weight,
             "evaluation_physical_steps": evaluation_physical_steps,
             "imagined_steps": imagined_steps,
             "physical_reward_mean": float(np.mean(physical_rewards)),
@@ -335,6 +435,8 @@ def train(
             "fingertip_contacts_mean": fingertip_contact_total / len(physical_rewards),
             "palm_contact_rate": palm_contact_total / len(physical_rewards),
             "forward_velocity_mean": forward_velocity_total / len(physical_rewards),
+            "command_forward_velocity_mean": command_forward_velocity_total
+            / len(physical_rewards),
             "velocity_tracking_error_mean": velocity_error_total / len(physical_rewards),
             "action_magnitude_mean": action_magnitude_total / len(physical_rewards),
             "completed_episodes": completed_episodes,
@@ -412,6 +514,7 @@ def train(
         stats["gpu_memory_limit_exceeded"] = memory_exceeded
         with logs.open("a") as out:
             out.write(json.dumps(stats) + "\n")
+        last_iteration = iteration
         if wandb_run is not None:
             wandb_run.log(
                 {k: v for k, v in stats.items() if isinstance(v, (int, float))}, step=physical_steps
@@ -421,37 +524,12 @@ def train(
             or physical_steps >= max_steps
             or memory_exceeded
         ):
-            atomic_save(
-                dict(
-                    config=cfg,
-                    seed=seed,
-                    iteration=iteration,
-                    physical_steps=physical_steps,
-                    evaluation_physical_steps=evaluation_physical_steps,
-                    imagined_steps=imagined_steps,
-                    actor=actor.state_dict(),
-                    critic=critic.state_dict(),
-                    dynamics=dynamics.state_dict(),
-                    wm_optimizer=wm.optimizer.state_dict(),
-                    actor_optimizer=bptt.actor_optimizer.state_dict(),
-                    critic_optimizer=bptt.critic_optimizer.state_dict(),
-                    ppo_optimizer=ppo.optimizer.state_dict(),
-                    ppo_log_std=ppo.log_std.detach(),
-                    replay_storage=replay._storage,
-                    replay_step=replay._step,
-                    replay_count=replay.num_transitions,
-                    torch_rng=torch.get_rng_state(),
-                    cuda_rng_states=torch.cuda.get_rng_state_all()
-                    if learner_device.type == "cuda"
-                    else None,
-                    numpy_rng=np.random.get_state(),
-                ),
-                run_dir / "checkpoint.pt",
-            )
-            if checkpoint_callback is not None:
-                checkpoint_callback()
+            save_checkpoint(iteration)
+            last_checkpoint_iteration = iteration
         if memory_exceeded:
             break
+    if last_iteration > last_checkpoint_iteration:
+        save_checkpoint(last_iteration)
     if wandb_run is not None:
         wandb_run.finish()
     print(run_dir)

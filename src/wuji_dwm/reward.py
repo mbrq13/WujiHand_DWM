@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import torch
 from .models import StateLayout, qconj, qrot, represent
 
@@ -17,6 +18,8 @@ def reward(
     limits=None,
     nominal_height=None,
     control_offset=None,
+    lift_weight=6.25,
+    progress_weight=0.0,
 ):
     """Returns per-step reward and its named components in Torch."""
     L = layout
@@ -37,6 +40,10 @@ def reward(
     prev_tip = qrot(offset_tip, prev_tip_body)
     contact = next_state[..., L.contact]
     tracking = torch.exp(-((velocity_v[..., :2] - command[..., :2]) ** 2).sum(-1) / 0.1**2)
+    speed = torch.linalg.vector_norm(command[..., :2], dim=-1)
+    progress = progress_weight * torch.tanh(
+        (velocity_v[..., :2] * command[..., :2]).sum(-1) / (speed.clamp(min=1e-8) * 0.1)
+    ) * (speed >= 0.02)
     yaw = 0.5 * torch.exp(-((angular_v[..., 2] - command[..., 2]) ** 2) / 0.225**2)
     tilt = -gravity_v[..., :2].square().sum(-1)
     footprint = -30 * ((tip - nominal_tip) ** 2 * tip.new_tensor([0.25, 1.0, 1.0])).sum((-1, -2))
@@ -53,10 +60,11 @@ def reward(
     effort = -2.5e-5 * (
         next_state[..., L.filtered] - next_state[..., L.qpos][..., 7:]
     ).square().sum(-1)
-    palm = -torch.sigmoid((0.05 - next_state[..., L.qpos][..., 2]) / 0.01)
-    other = torch.zeros_like(palm)
+    palm = -next_state[..., L.palm_contact].squeeze(-1)
+    other = -next_state[..., L.other_contact].squeeze(-1)
     terms = dict(
         tracking=tracking,
+        progress=progress,
         yaw=yaw,
         tilt=tilt,
         footprint=footprint,
@@ -72,27 +80,25 @@ def reward(
         if nominal_height is None:
             raise ValueError("standing and recovery rewards require settled nominal height")
         terms["tracking"] = torch.zeros_like(tracking)
+        terms["progress"] = torch.zeros_like(progress)
         terms["yaw"] = torch.zeros_like(yaw)
         height_weight = 10 if task == "standing" else 5
         terms["height"] = (
             -height_weight * (next_state[..., L.qpos][..., 2] - nominal_height).square()
         )
     if version == "v2":
-        speed = torch.linalg.vector_norm(command[..., :2], dim=-1)
         ema = next_state[..., L.lift_ema].reshape(*next_state.shape[:-1], 5, 2)
         amp = torch.linalg.vector_norm(ema, dim=-1)
         u = ((amp - 0.005) / 0.010).clamp(0, 1)
-        gate = (
-            (1 - contact)
-            * next_state[..., L.had_contact]
-            * torch.sigmoid((speed[..., None] - 0.02) / 0.005)
-        )
-        terms["lift"] = 6.25 * (gate * u.square() * (3 - 2 * u)).sum(-1)
+        swing_gate = (1 - contact) * torch.sigmoid((speed[..., None] - 0.02) / 0.005)
+        terms["lift"] = lift_weight * (
+            swing_gate * next_state[..., L.had_contact] * u.square() * (3 - 2 * u)
+        ).sum(-1)
         tip_v = (tip - prev_tip) / 0.02
         direction = (tip_v[..., :2] * command[..., None, :2]).sum(-1) / speed[..., None].clamp(
             min=1e-6
         )
-        terms["direction"] = -0.5 * (gate * torch.nn.functional.softplus(-direction * 10) / 10).sum(
+        terms["direction"] = -0.5 * (swing_gate * torch.nn.functional.softplus(-direction * 10) / 10).sum(
             -1
         )
         terms["vertical_velocity"] = -2 * velocity_v[..., 2].square()
@@ -107,6 +113,12 @@ def termination_probability(state, layout: StateLayout, control_offset=None):
         gravity_v = rep[..., 1:4]
     else:
         gravity_v = qrot(qconj(control_offset).expand(*rep.shape[:-1], 4), rep[..., 1:4])
-    height = torch.sigmoid((0.05 - state[..., L.qpos][..., 2]) / 0.01)
-    tilt = torch.sigmoid((gravity_v[..., :2].square().sum(-1) - 0.35) / 0.03)
-    return 1 - (1 - height) * (1 - tilt)
+    height = torch.sigmoid((0.04 - state[..., L.qpos][..., 2]) / 0.01)
+    roll = torch.sigmoid(
+        (gravity_v[..., 0].abs() - math.sin(math.radians(35))) / 0.03
+    )
+    pitch = torch.sigmoid(
+        (gravity_v[..., 1].abs() - math.sin(math.radians(30))) / 0.03
+    )
+    palm = state[..., L.palm_contact].squeeze(-1).clamp(0, 1)
+    return 1 - (1 - height) * (1 - roll) * (1 - pitch) * (1 - palm)

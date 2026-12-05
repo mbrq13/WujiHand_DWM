@@ -25,6 +25,9 @@ def test_mjlab_cpu_matches_standard_mujoco():
             np.testing.assert_allclose(states[i, :53], result[1][:53], atol=5e-4)
             np.testing.assert_allclose(rewards[i], result[2], atol=5e-4)
             np.testing.assert_array_equal(infos[i]["contacts"], result[5]["contacts"])
+            np.testing.assert_allclose(
+                infos[i]["control_velocity"], result[5]["control_velocity"], atol=5e-4
+            )
             assert terminated[i] == result[3]
             assert truncated[i] == result[4]
         if step == 2:

@@ -5,7 +5,7 @@ import numpy as np
 import torch
 
 from .env import EnvConfig, WujiEnv
-from .models import Dynamics, StateLayout
+from .models import Dynamics, StateLayout, qintegrate
 from .kinematics import DifferentiableFingertips
 
 
@@ -90,4 +90,119 @@ def diagnose(run_dir, seeds=(2000, 2001, 2002), horizon=8):
         "multi_step_mean": mean_values(errors),
         "held_out_seeds": list(seeds),
         "horizon": horizon,
+    }
+
+
+def diagnose_replay(run_dir, max_samples_per_group=256):
+    """Measure one-step model errors by contact event on stored training transitions."""
+    ck = torch.load(Path(run_dir) / "checkpoint.pt", map_location="cpu", weights_only=False)
+    cfg = ck["config"]
+    ec = EnvConfig(**cfg["env"])
+    layout = StateLayout(delay_steps=ec.delay_steps)
+    template = WujiEnv(ec)
+    model = Dynamics(
+        layout,
+        DifferentiableFingertips(template.model, template.tip_sites),
+        tuple(cfg.get("model_hidden", [512, 512, 256])),
+        ec.control_dt,
+        ec.action_scale,
+        ec.filter_hz,
+        reward_version=ec.reward,
+    )
+    model.load_state_dict(ck["dynamics"])
+    model.eval()
+    limits = torch.as_tensor(template.limits, dtype=torch.float32)
+    storage = ck["replay_storage"]
+    envs, capacity = storage.batch_size
+    count = int(ck["replay_count"])
+    base = int(ck["replay_step"]) if count == capacity else 0
+    slots = (base + torch.arange(count)) % capacity
+    state = storage["state"][:, slots].reshape(-1, layout.dim)
+    target = storage["next_state"][:, slots].reshape(-1, layout.dim)
+    action = storage["action"][:, slots].reshape(-1, layout.joints)
+    terminated = storage["terminated"][:, slots].reshape(-1)
+    before = state[:, layout.contact] > 0.5
+    after = target[:, layout.contact] > 0.5
+    liftoff = (before & ~after).any(-1)
+    touchdown = (~before & after).any(-1)
+    change = liftoff | touchdown
+    forbidden = (
+        (target[:, layout.palm_contact].squeeze(-1) > 0.5)
+        | (target[:, layout.other_contact].squeeze(-1) > 0.5)
+    )
+    groups = {
+        "all": torch.ones_like(change),
+        "stable_contact": ~change & ~forbidden & ~terminated,
+        "liftoff": liftoff,
+        "touchdown": touchdown,
+        "forbidden_contact": forbidden,
+        "fall": terminated,
+    }
+    generator = torch.Generator().manual_seed(42)
+
+    def constant_velocity(s):
+        pred = s.clone()
+        qpos = s[..., layout.qpos]
+        qvel = s[..., layout.qvel]
+        pred[..., layout.qpos.start : layout.qpos.start + 3] = qpos[..., :3] + ec.control_dt * qvel[..., :3]
+        pred[..., layout.qpos.start + 3 : layout.qpos.start + 7] = qintegrate(
+            qpos[..., 3:7], qvel[..., 3:6], ec.control_dt
+        )
+        pred[..., layout.qpos.start + 7 : layout.qpos.stop] = (
+            qpos[..., 7:] + ec.control_dt * qvel[..., 6:]
+        )
+        pred[..., layout.tip] = model.kinematics(pred[..., layout.qpos][..., 7:]).flatten(-2)
+        return pred
+
+    def errors(pred, truth):
+        return {
+            "root_position_m": float(torch.linalg.vector_norm(
+                pred[..., layout.qpos][..., :3] - truth[..., layout.qpos][..., :3], dim=-1
+            ).mean()),
+            "base_linear_velocity_m_s": float(torch.linalg.vector_norm(
+                pred[..., layout.qvel][..., :3] - truth[..., layout.qvel][..., :3], dim=-1
+            ).mean()),
+            "base_angular_velocity_rad_s": float(torch.linalg.vector_norm(
+                pred[..., layout.qvel][..., 3:6] - truth[..., layout.qvel][..., 3:6], dim=-1
+            ).mean()),
+            "joint_position_rmse_rad": float((
+                pred[..., layout.qpos][..., 7:] - truth[..., layout.qpos][..., 7:]
+            ).square().mean().sqrt()),
+            "tip_position_rmse_m": float((
+                pred[..., layout.tip] - truth[..., layout.tip]
+            ).square().mean().sqrt()),
+            "tip_contact_brier": float((
+                pred[..., layout.contact] - truth[..., layout.contact]
+            ).square().mean()),
+            "palm_other_contact_brier": float((
+                pred[..., layout.palm_contact.start : layout.other_contact.stop]
+                - truth[..., layout.palm_contact.start : layout.other_contact.stop]
+            ).square().mean()),
+        }
+
+    result = {}
+    with torch.no_grad():
+        for name, mask in groups.items():
+            ids = torch.nonzero(mask).flatten()
+            total = int(ids.numel())
+            if total == 0:
+                result[name] = {"count": 0}
+                continue
+            if total > max_samples_per_group:
+                ids = ids[torch.randperm(total, generator=generator)[:max_samples_per_group]]
+            s, a, y = state[ids], action[ids], target[ids]
+            predictions = {
+                "world_model": model(s, a, limits),
+                "persistence": s,
+                "constant_velocity": constant_velocity(s),
+            }
+            result[name] = {
+                "count": total,
+                "sampled": int(ids.numel()),
+                "errors": {key: errors(pred, y) for key, pred in predictions.items()},
+            }
+    return {
+        "source": "training_replay",
+        "physical_transitions_stored": envs * count,
+        "groups": result,
     }

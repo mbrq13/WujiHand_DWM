@@ -6,7 +6,7 @@ The starting pose in `configs/env/nominal_stance.json` comes from the user's sav
 
 MuJoCo runs at 0.005 s and the controller at 0.02 s. The policy's clipped 20-value action is transformed by `0.06*tanh(action)` radians, added to joint targets, clamped to model limits, delayed one control step, and filtered at 3 Hz before reaching original position actuators. The paper's 18.7× stiffness calibration is not applied because matching MuJoCo torque limits and hardware response requires measurement.
 
-Optional domain randomization samples distal-link friction scale in [0.3, 1.3] and position-actuator gain scale in [0.78, 1.22] at reset, following the paper's reported ranges. Both sampled scales are included in the privileged 194-value model state. Randomization is disabled by default until the nominal physical model is calibrated; changing gain without a matched hardware torque calibration is an approximation.
+Optional domain randomization samples distal-link friction scale in [0.3, 1.3] and position-actuator gain scale in [0.78, 1.22] at reset, following the paper's reported ranges. Both sampled scales are included in the privileged 196-value model state. Randomization is disabled by default until the nominal physical model is calibrated; changing gain without a matched hardware torque calibration is an approximation.
 
 The batched MJLab backend matches CPU MuJoCo's base state, reward, and fingertip contact labels over short CPU parity tests with the Euler scene. Per-world friction and actuator-gain randomization is implemented and passed a CPU isolation test. The CUDA path has not yet been tested.
 

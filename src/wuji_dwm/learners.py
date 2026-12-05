@@ -10,6 +10,21 @@ from .models import StateLayout, actor_frame
 from .reward import reward, termination_probability
 
 
+# Characteristic scales used to report comparable dimensionless prediction errors.
+# Orientation uses the sign-invariant mean squared quaternion-component error.
+WM_LOSS_SCALES = {
+    "root_position": 0.01,           # m
+    "root_orientation": 0.05,        # quaternion components, about 0.1 rad
+    "joint_position": 0.1,           # rad
+    "base_linear_velocity": 0.1,    # m/s
+    "base_angular_velocity": 1.0,   # rad/s
+    "joint_velocity": 1.0,          # rad/s
+    "tip_position": 0.01,            # m
+    "tip_contact": 1.0,             # binary cross-entropy
+    "forbidden_contact": 1.0,       # binary cross-entropy
+}
+
+
 def gae_returns(values, last_value, rewards, dones, gamma=0.99, lam=0.95):
     """SuperMimic GAE recurrence, with continuous soft-done support."""
     out = torch.empty_like(values)
@@ -25,9 +40,16 @@ def gae_returns(values, last_value, rewards, dones, gamma=0.99, lam=0.95):
 
 
 class WorldModelTrainer:
-    def __init__(self, dynamics: nn.Module, lr=2e-4, grad_clip=1.0):
+    def __init__(self, dynamics: nn.Module, lr=2e-4, grad_clip=1.0, loss_weights=None):
         self.dynamics = dynamics
         self.grad_clip = grad_clip
+        if loss_weights is not None:
+            unknown = set(loss_weights) - set(WM_LOSS_SCALES)
+            if unknown or any(value < 0 for value in loss_weights.values()):
+                raise ValueError(f"invalid world-model loss weights: {unknown}")
+            self.loss_weights = {name: float(loss_weights.get(name, 1.0)) for name in WM_LOSS_SCALES}
+        else:
+            self.loss_weights = None
         self.optimizer = torch.optim.Adam(dynamics.parameters(), lr=lr)
 
     def update(self, state, action, next_state, limits=None):
@@ -38,6 +60,7 @@ class WorldModelTrainer:
             state, action, next_state = state[:, None], action[:, None], next_state[:, None]
         current = state[:, 0]
         losses = []
+        raw_components = {name: [] for name in WM_LOSS_SCALES}
         for t in range(action.shape[1]):
             pred = self.dynamics(current, action[:, t], limits)
             target = next_state[:, t]
@@ -48,14 +71,44 @@ class WorldModelTrainer:
             contact = nn.functional.binary_cross_entropy(
                 pred[..., L.contact].clamp(1e-6, 1 - 1e-6), target[..., L.contact]
             )
-            losses.append(
-                100 * qerr[..., :3].mean()
-                + 100 * ori.mean()
-                + 10 * qerr[..., 7:].mean()
-                + (pred[..., L.qvel] - target[..., L.qvel]).square().mean()
-                + 10 * (pred[..., L.tip] - target[..., L.tip]).square().mean()
-                + 0.1 * contact
+            forbidden_target = target[..., L.palm_contact.start : L.other_contact.stop]
+            forbidden_pred = pred[..., L.palm_contact.start : L.other_contact.stop]
+            forbidden_contact = nn.functional.binary_cross_entropy(
+                forbidden_pred.clamp(1e-6, 1 - 1e-6),
+                forbidden_target,
+                weight=1 + 9 * forbidden_target,
             )
+            velocity_error = (pred[..., L.qvel] - target[..., L.qvel]).square()
+            terms = {
+                "root_position": qerr[..., :3].mean(),
+                "root_orientation": ori.mean(),
+                "joint_position": qerr[..., 7:].mean(),
+                "base_linear_velocity": velocity_error[..., :3].mean(),
+                "base_angular_velocity": velocity_error[..., 3:6].mean(),
+                "joint_velocity": velocity_error[..., 6:].mean(),
+                "tip_position": (pred[..., L.tip] - target[..., L.tip]).square().mean(),
+                "tip_contact": contact,
+                "forbidden_contact": forbidden_contact,
+            }
+            for name, value in terms.items():
+                raw_components[name].append(value.detach())
+            if self.loss_weights is None:
+                # Preserve earlier runs until component scales and weights are validated.
+                loss_t = (
+                    100 * terms["root_position"]
+                    + 100 * terms["root_orientation"]
+                    + 10 * terms["joint_position"]
+                    + velocity_error.mean()
+                    + 10 * terms["tip_position"]
+                    + 0.1 * terms["tip_contact"]
+                    + terms["forbidden_contact"]
+                )
+            else:
+                loss_t = sum(
+                    self.loss_weights[name] * value / WM_LOSS_SCALES[name] ** 2
+                    for name, value in terms.items()
+                )
+            losses.append(loss_t)
             current = pred
         loss = torch.stack(losses).mean()
         self.optimizer.zero_grad(set_to_none=True)
@@ -64,7 +117,12 @@ class WorldModelTrainer:
         if not torch.isfinite(loss):
             raise FloatingPointError("world model loss became non-finite")
         self.optimizer.step()
-        return dict(world_model_loss=float(loss.detach()), model_grad_norm=float(grad))
+        stats = dict(world_model_loss=float(loss.detach()), model_grad_norm=float(grad))
+        for name, values in raw_components.items():
+            mean = torch.stack(values).mean()
+            stats[f"wm_raw_{name}"] = float(mean)
+            stats[f"wm_normalized_{name}"] = float(mean / WM_LOSS_SCALES[name] ** 2)
+        return stats
 
 
 class BpttTrainer:
@@ -80,6 +138,8 @@ class BpttTrainer:
         control_offset=None,
         task="forward",
         version="v1",
+        lift_weight=6.25,
+        progress_weight=0.0,
         horizon=8,
         gamma=0.99,
         lam=0.95,
@@ -92,6 +152,7 @@ class BpttTrainer:
         self.nominal_q = nominal_q
         self.control_offset = control_offset
         self.task, self.version = task, version
+        self.lift_weight, self.progress_weight = lift_weight, progress_weight
         self.horizon, self.gamma, self.lam, self.grad_clip = horizon, gamma, lam, grad_clip
         self.actor_optimizer = torch.optim.Adam(actor.parameters(), lr=lr)
         self.critic_optimizer = torch.optim.Adam(critic.parameters(), lr=lr)
@@ -117,6 +178,8 @@ class BpttTrainer:
                 limits,
                 self.nominal_height,
                 self.control_offset,
+                lift_weight=self.lift_weight,
+                progress_weight=self.progress_weight,
             )
             done = termination_probability(next_state, self.layout, self.control_offset)
             ret = ret + self.gamma**t * survival * r

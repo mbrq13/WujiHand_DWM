@@ -1,0 +1,38 @@
+# Follow-up experiment; retain the original H100 configuration as the historical record.
+method: dwm
+num_envs: 512
+env:
+  task: forward
+  reward: v2
+  episode_seconds: 20.0
+  domain_randomization: false
+  lift_weight: 6.25
+  progress_weight: 1.0
+lift_weight_final: 0.625
+# One tenth of the paper's 18k + 36k per-env steps, fitted to this bounded run.
+lift_decay_start_per_env: 1800
+lift_decay_duration_per_env: 3600
+actor_hidden: [512, 256, 128]
+critic_hidden: [256, 128, 64]
+model_hidden: [512, 512, 256]
+replay_capacity: 1024
+warmup_steps: 32768
+warmup_action_limit: 0.35
+exploration_std: 0.1
+wm_batch_size: 256
+actor_batch_size: 256
+wm_batches: 4
+wm_horizon: 8
+horizon: 32
+rollout_steps: 24
+max_physical_steps: 5000000
+max_iterations: 10000
+max_runtime_seconds: 1650
+evaluation_interval: 10
+checkpoint_interval: 10
+gamma: 0.99
+lam: 0.95
+grad_clip: 1.0
+max_imagined_transitions: 1000000000
+logging_backend: local
+max_gpu_memory_gb: 60

@@ -95,6 +95,8 @@ class StateLayout:
             ("had_contact", 5),
             ("tip", 15),
             ("contact", 5),
+            ("palm_contact", 1),
+            ("other_contact", 1),
             ("physical_params", 2),
         ]
         start = 0
@@ -184,7 +186,7 @@ class Dynamics(nn.Module):
         context_dim = layout.dim - (13 + 2 * layout.joints)  # controller, command, reward state
         self.state_norm = RunningNorm(rep_dim + context_dim)
         self.action_norm = RunningNorm(layout.joints)
-        self.net = mlp(rep_dim + context_dim + layout.joints, tuple(hidden), 6 + layout.joints + 5)
+        self.net = mlp(rep_dim + context_dim + layout.joints, tuple(hidden), 6 + layout.joints + 7)
 
     def features(self, state):
         L = self.layout
@@ -203,7 +205,9 @@ class Dynamics(nn.Module):
         pred = self.net(x)
         dv, dw = pred[..., :3], pred[..., 3:6]
         dj = pred[..., 6 : 6 + L.joints]
-        contact = torch.sigmoid(pred[..., -5:])
+        contact = torch.sigmoid(pred[..., -7:-2])
+        palm_contact = torch.sigmoid(pred[..., -2:-1])
+        other_contact = torch.sigmoid(pred[..., -1:])
         c = self.substep_coeff
         v_b, w_b = rep[..., 4:7], rep[..., 7:10]
         next_pos = qpos[..., :3] + self.dt * qrot(quat, v_b + c * dv)
@@ -230,11 +234,13 @@ class Dynamics(nn.Module):
         if self.reward_version == "v2":
             speed = torch.linalg.vector_norm(state[..., L.command][..., :2], dim=-1, keepdim=True)
             frequency = (1 + (speed - 0.02) / 0.14 * 2.5).clamp(1, 3.5)
-            phase = torch.remainder(phase + 2 * math.pi * frequency * self.dt, 2 * math.pi)
+            next_phase = phase + 2 * math.pi * frequency * self.dt
+            wrapped = next_phase >= 2 * math.pi
+            phase = torch.remainder(next_phase, 2 * math.pi)
             tip_vz = ((tip - state[..., L.tip]) / self.dt).reshape(*tip.shape[:-1], 5, 3)[..., 2]
             wave = torch.stack([torch.cos(phase) * tip_vz, -torch.sin(phase) * tip_vz], -1)
             ema = (1 - self.dt / (self.dt + 0.3)) * ema + self.dt / (self.dt + 0.3) * wave
-            had = torch.maximum(had, contact)
+            had = torch.maximum(torch.where(wrapped, 0, had), contact)
         return torch.cat(
             [
                 next_pos,
@@ -251,6 +257,8 @@ class Dynamics(nn.Module):
                 had,
                 tip,
                 contact,
+                palm_contact,
+                other_contact,
                 state[..., L.physical_params],
             ],
             -1,

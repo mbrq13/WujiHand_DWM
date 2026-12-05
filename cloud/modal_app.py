@@ -1,7 +1,8 @@
-"""Pinned Modal image and remote entrypoints with MJLab Warp physical rollouts."""
+"""Two Modal functions: check the environment and train on one H100 GPU."""
 
-from pathlib import Path
 import os
+from pathlib import Path
+
 import modal
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,29 +40,16 @@ image = (
 
 
 @app.function(image=image, timeout=180)
-def _smoke(steps: int = 20):
-    import numpy as np
-    from wuji_dwm.env import WujiEnv
-
-    env = WujiEnv()
-    obs, state = env.reset()
-    for _ in range(steps):
-        obs, state, reward, done, trunc, _ = env.step(np.zeros(20))
-        if not (np.isfinite(obs).all() and np.isfinite(state).all() and np.isfinite(reward)):
-            raise FloatingPointError("invalid MuJoCo state")
-        if done or trunc:
-            env.reset()
-    return {"steps": steps, "obs_dim": len(obs), "state_dim": len(state)}
-
-
-@app.function(image=image, timeout=180)
-def _validate():
+def check(steps: int = 20):
     import json
     import subprocess
 
     import mjlab
     import mujoco
     import mujoco_warp
+    import numpy as np
+
+    from wuji_dwm.env import WujiEnv
 
     del mjlab, mujoco_warp
     manifest = json.loads(Path("/app/dependencies.lock.json").read_text())["repositories"]
@@ -71,53 +59,35 @@ def _validate():
         ).strip()
         if actual != spec["commit"]:
             raise RuntimeError(f"{name}: {actual} != {spec['commit']}")
+
     model = mujoco.MjModel.from_xml_path("/app/outputs/assets/wuji_right_locomotion.xml")
+    env = WujiEnv()
+    obs, state = env.reset()
+    for _ in range(steps):
+        obs, state, reward, done, trunc, _ = env.step(np.zeros(20))
+        if not (np.isfinite(obs).all() and np.isfinite(state).all() and np.isfinite(reward)):
+            raise FloatingPointError("invalid MuJoCo state")
+        if done or trunc:
+            obs, state = env.reset()
     return {
         "repositories": len(manifest),
         "mujoco": mujoco.__version__,
         "nq": model.nq,
         "nu": model.nu,
+        "steps": steps,
+        "obs_dim": len(obs),
+        "state_dim": len(state),
     }
-
-
-@app.function(image=image, timeout=1800)
-def _benchmark(num_envs: int = 2, steps: int = 100):
-    import time
-    import numpy as np
-    from wuji_dwm.env import CpuVectorEnv, EnvConfig
-
-    env = CpuVectorEnv(num_envs, EnvConfig())
-    env.reset()
-    actions = np.zeros((num_envs, 20))
-    start = time.perf_counter()
-    for _ in range(steps):
-        env.step(actions)
-    elapsed = time.perf_counter() - start
-    return {
-        "backend": "cpu_mujoco",
-        "num_envs": num_envs,
-        "transitions_per_second": num_envs * steps / elapsed,
-        "seconds": elapsed,
-    }
-
-
-@app.function(image=image, timeout=1800, gpu="L4")
-def _warp_benchmark(num_envs: int = 512, steps: int = 100):
-    import sys
-
-    sys.path.insert(0, "/app/scripts")
-    from mjlab_smoke import run
-
-    return run(num_envs, steps, "cuda:0")
 
 
 @app.function(
-    image=image, timeout=10800, volumes={"/results": volume}, gpu="L4", secrets=wandb_secrets
+    image=image, timeout=2100, volumes={"/results": volume}, gpu="H100",
+    max_containers=1, secrets=wandb_secrets
 )
-def _train(config: str, seed: int, resume: str | None):
-    from wuji_dwm.runner import train
+def train(config: str = "forward_dwm_probe", seed: int = 42, resume: str | None = None):
+    from wuji_dwm.runner import train as run_training
 
-    run = train(
+    run = run_training(
         config,
         seed,
         resume=resume,
@@ -127,71 +97,3 @@ def _train(config: str, seed: int, resume: str | None):
     )
     volume.commit()
     return run.name
-
-
-@app.function(image=image, timeout=1800, volumes={"/results": volume})
-def _evaluate(run_id: str):
-    from wuji_dwm.cli import load_actor
-    from wuji_dwm.runner import evaluate
-
-    volume.reload()
-    actor, cfg = load_actor(Path("/results") / run_id)
-    return evaluate(actor, cfg, seeds=(1000, 1001, 1002))
-
-
-@app.function(image=image, timeout=1800, volumes={"/results": volume})
-def _video(run_id: str, frames: int = 150):
-    from wuji_dwm.cli import load_actor, render_video
-
-    volume.reload()
-    actor, cfg = load_actor(Path("/results") / run_id)
-    target = Path("/results") / run_id / "evaluation.mp4"
-    render_video(actor, cfg, target, frames)
-    volume.commit()
-    return str(target)
-
-
-@app.local_entrypoint()
-def smoke_test(steps: int = 20):
-    print(_smoke.remote(steps))
-
-
-@app.local_entrypoint()
-def validate_dependencies():
-    print(_validate.remote())
-
-
-@app.local_entrypoint()
-def benchmark(num_envs: int = 2, steps: int = 100):
-    print(_benchmark.remote(num_envs, steps))
-
-
-@app.local_entrypoint()
-def warp_benchmark(num_envs: int = 512, steps: int = 100, gpu: str = "L4"):
-    if gpu not in {"L4", "A10", "L40S"}:
-        raise ValueError("gpu must be L4, A10, or L40S")
-    print(_warp_benchmark.with_options(gpu=gpu).remote(num_envs, steps))
-
-
-@app.local_entrypoint()
-def train(config: str = "smoke", seed: int = 42, resume: str | None = None, gpu: str = "L4"):
-    if gpu not in {"L4", "A10", "L40S"}:
-        raise ValueError("gpu must be L4, A10, or L40S")
-    print(_train.with_options(gpu=gpu).remote(config, seed, resume))
-
-
-@app.local_entrypoint()
-def train_world_model(config: str = "world_model", seed: int = 42, gpu: str = "L4"):
-    if gpu not in {"L4", "A10", "L40S"}:
-        raise ValueError("gpu must be L4, A10, or L40S")
-    print(_train.with_options(gpu=gpu).remote(config, seed, None))
-
-
-@app.local_entrypoint()
-def evaluate(run_id: str):
-    print(_evaluate.remote(run_id))
-
-
-@app.local_entrypoint()
-def video(run_id: str, frames: int = 150):
-    print(_video.remote(run_id, frames))

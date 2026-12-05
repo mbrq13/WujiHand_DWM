@@ -201,9 +201,8 @@ class MjlabVectorEnv:
             dim=-1,
         )
 
-    def _state(self, contact: torch.Tensor | None = None) -> torch.Tensor:
-        if contact is None:
-            contact = self._contacts()[0]
+    def _state(self) -> torch.Tensor:
+        contact, palm, other = self._contacts()
         parameters = torch.stack((self.friction_scale, self.gain_scale), dim=-1)
         return torch.cat(
             (
@@ -219,6 +218,8 @@ class MjlabVectorEnv:
                 self.had_contact,
                 self._tip_local().flatten(1),
                 contact,
+                palm[:, None],
+                other[:, None],
                 parameters,
             ),
             dim=-1,
@@ -289,6 +290,11 @@ class MjlabVectorEnv:
         tracking = torch.exp(
             -torch.sum((local_v[:, :2] - self.command[:, :2]) ** 2, dim=-1) / 0.1**2
         )
+        speed = torch.linalg.vector_norm(self.command[:, :2], dim=-1)
+        progress = self.cfg.progress_weight * torch.tanh(
+            torch.sum(local_v[:, :2] * self.command[:, :2], dim=-1)
+            / (speed.clamp(min=1e-8) * 0.1)
+        ) * (speed >= 0.02)
         yaw = 0.5 * torch.exp(-((local_w[:, 2] - self.command[:, 2]) ** 2) / 0.225**2)
         footprint = -30 * torch.sum(
             (tips - self.nominal_tips) ** 2 * torch.tensor([0.25, 1.0, 1.0], device=self.device),
@@ -299,6 +305,7 @@ class MjlabVectorEnv:
         margin = torch.minimum((qj - self.limits[:, 0]) / width, (self.limits[:, 1] - qj) / width)
         components = {
             "tracking": tracking,
+            "progress": progress,
             "yaw": yaw,
             "tilt": -torch.sum(gravity[:, :2] ** 2, dim=-1),
             "footprint": footprint,
@@ -312,16 +319,17 @@ class MjlabVectorEnv:
         }
         if self.cfg.task == "standing":
             components["tracking"] = torch.zeros_like(tracking)
+            components["progress"] = torch.zeros_like(progress)
             components["yaw"] = torch.zeros_like(yaw)
             components["height"] = -10 * (qpos[:, 2] - self.reference.nominal_height) ** 2
         elif self.cfg.task == "recovery":
+            components["progress"] = torch.zeros_like(progress)
             components["height"] = -5 * (qpos[:, 2] - self.reference.nominal_height) ** 2
         if self.cfg.reward == "v2":
-            speed = torch.linalg.vector_norm(self.command[:, :2], dim=-1)
             frequency = torch.clamp(1 + (speed - 0.02) / 0.14 * 2.5, 1, 3.5)
-            self.phase = torch.remainder(
-                self.phase + 2 * math.pi * frequency * self.cfg.control_dt, 2 * math.pi
-            )
+            next_phase = self.phase + 2 * math.pi * frequency * self.cfg.control_dt
+            wrapped = next_phase >= 2 * math.pi
+            self.phase = torch.remainder(next_phase, 2 * math.pi)
             tip_v = (tips - old_tip) / self.cfg.control_dt
             alpha = self.cfg.control_dt / (self.cfg.control_dt + 0.3)
             wave = torch.stack(
@@ -332,17 +340,21 @@ class MjlabVectorEnv:
                 dim=-1,
             )
             self.lift_ema = (1 - alpha) * self.lift_ema + alpha * wave
-            self.had_contact = torch.maximum(self.had_contact, contact)
+            self.had_contact = torch.maximum(
+                torch.where(wrapped[:, None], 0, self.had_contact), contact
+            )
             amp = torch.linalg.vector_norm(self.lift_ema, dim=-1)
             smoothstep = torch.clamp((amp - 0.005) / 0.010, 0, 1)
             smoothstep = smoothstep**2 * (3 - 2 * smoothstep)
-            gate = (1 - contact) * self.had_contact * (speed >= 0.02)[:, None]
-            components["lift"] = 6.25 * torch.sum(gate * smoothstep, dim=-1)
+            swing_gate = (1 - contact) * (speed >= 0.02)[:, None]
+            components["lift"] = self.cfg.lift_weight * torch.sum(
+                swing_gate * self.had_contact * smoothstep, dim=-1
+            )
             direction = torch.sum(
                 tip_v[:, :, :2] * self.command[:, None, :2], dim=-1
             ) / torch.clamp(speed[:, None], min=1e-8)
             components["direction"] = -0.5 * torch.sum(
-                gate * torch.clamp(-direction, min=0), dim=-1
+                swing_gate * torch.clamp(-direction, min=0), dim=-1
             )
             components["vertical_velocity"] = -2 * local_v[:, 2] ** 2
             components["roll_pitch_rate"] = -0.05 * torch.sum(local_w[:, :2] ** 2, dim=-1)
@@ -394,6 +406,9 @@ class MjlabVectorEnv:
         contact_np = contact.detach().cpu().numpy()
         palm_np = palm.detach().cpu().numpy()
         velocity_np = self.sim.data.qvel[:, :3].detach().cpu().numpy()
+        control_velocity_np = _inverse_rotate(
+            self._control_quat(), self.sim.data.qvel[:, :3]
+        ).detach().cpu().numpy()
         position_np = qpos[:, :3].detach().cpu().numpy()
         component_np = {k: v.detach().cpu().numpy() for k, v in components.items()}
         infos = [
@@ -402,6 +417,7 @@ class MjlabVectorEnv:
                 "contacts": contact_np[i].copy(),
                 "palm_contact": bool(palm_np[i]),
                 "velocity": velocity_np[i].copy(),
+                "control_velocity": control_velocity_np[i].copy(),
                 "position": position_np[i].copy(),
             }
             for i in range(self.n)

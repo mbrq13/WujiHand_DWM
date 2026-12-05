@@ -107,6 +107,7 @@ def main():
     e = sub.add_parser("evaluate")
     e.add_argument("run_dir")
     e.add_argument("--seeds", nargs="+", type=int, default=[1000, 1001])
+    e.add_argument("--varied", action="store_true", help="vary valid start joints, velocities and forward command")
     v = sub.add_parser("video")
     v.add_argument("run_dir")
     v.add_argument("--output", required=True)
@@ -119,6 +120,17 @@ def main():
     d = sub.add_parser("diagnose")
     d.add_argument("run_dir")
     d.add_argument("--horizon", type=int, default=8)
+    d.add_argument("--replay", action="store_true", help="compare one-step model errors with simple predictors by replay contact event")
+    bv = sub.add_parser("build-validation")
+    bv.add_argument("run_dir")
+    bv.add_argument("--output", required=True)
+    bv.add_argument("--episodes", type=int, default=24)
+    bv.add_argument("--steps", type=int, default=64)
+    bv.add_argument("--vary-command", action="store_true")
+    vm = sub.add_parser("validate-model")
+    vm.add_argument("run_dir")
+    vm.add_argument("--dataset", required=True)
+    vm.add_argument("--max-windows", type=int, default=128)
     a = p.parse_args()
     if a.command == "train":
         train(a.config, a.seed, a.resume, a.result_root)
@@ -155,7 +167,7 @@ def main():
     elif a.command in {"evaluate", "video", "export", "play"}:
         actor, cfg = load_actor(a.run_dir)
         if a.command == "evaluate":
-            print(json.dumps(evaluate(actor, cfg, a.seeds), indent=2))
+            print(json.dumps(evaluate(actor, cfg, a.seeds, varied=a.varied), indent=2))
         elif a.command == "video":
             render_video(actor, cfg, a.output, a.frames)
         elif a.command == "play":
@@ -172,9 +184,20 @@ def main():
             )
             print(a.output)
     elif a.command == "diagnose":
-        from .diagnostics import diagnose
+        from .diagnostics import diagnose, diagnose_replay
 
-        print(json.dumps(diagnose(a.run_dir, horizon=a.horizon), indent=2))
+        result = diagnose_replay(a.run_dir) if a.replay else diagnose(a.run_dir, horizon=a.horizon)
+        print(json.dumps(result, indent=2))
+    elif a.command == "build-validation":
+        from .validation import build_validation
+
+        print(json.dumps(build_validation(
+            a.run_dir, a.output, a.episodes, a.steps, vary_command=a.vary_command
+        ), indent=2))
+    elif a.command == "validate-model":
+        from .validation import validate_model
+
+        print(json.dumps(validate_model(a.run_dir, a.dataset, max_windows=a.max_windows), indent=2))
 
 
 if __name__ == "__main__":
