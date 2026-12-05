@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import nn
 from torch.distributions import Normal
@@ -52,10 +54,13 @@ class WorldModelTrainer:
             self.loss_weights = None
         self.optimizer = torch.optim.Adam(dynamics.parameters(), lr=lr)
 
-    def update(self, state, action, next_state, limits=None):
+    def update(
+        self, state, action, next_state, limits=None,
+        jacobian_batch=None, jacobian_weight=0.0, jacobian_scale=0.05,
+    ):
         L = self.dynamics.layout
         self.dynamics.train().requires_grad_(True)
-        self.dynamics.update_norm(state, action)
+        self.dynamics.update_norm(state, action, limits)
         if state.ndim == 2:
             state, action, next_state = state[:, None], action[:, None], next_state[:, None]
         current = state[:, 0]
@@ -111,6 +116,26 @@ class WorldModelTrainer:
             losses.append(loss_t)
             current = pred
         loss = torch.stack(losses).mean()
+        jacobian_loss = None
+        if jacobian_batch is not None and jacobian_weight > 0:
+            js, ja, direction, physical_derivative, epsilon = jacobian_batch
+            alpha = 1 - math.exp(-2 * math.pi * self.dynamics.filter_hz * self.dynamics.dt)
+            perturbation = epsilon / alpha * direction
+            delay_tail = slice(L.delay.stop - L.joints, L.delay.stop)
+            plus, minus = js.clone(), js.clone()
+            plus[..., delay_tail] = js[..., delay_tail] + perturbation
+            minus[..., delay_tail] = js[..., delay_tail] - perturbation
+            plus_velocity = self.dynamics(plus, ja, limits)[
+                ..., L.qvel.start : L.qvel.start + 3
+            ]
+            minus_velocity = self.dynamics(minus, ja, limits)[
+                ..., L.qvel.start : L.qvel.start + 3
+            ]
+            predicted_derivative = (plus_velocity - minus_velocity) / (2 * epsilon)
+            jacobian_loss = (
+                (predicted_derivative - physical_derivative) / jacobian_scale
+            ).square().mean()
+            loss = loss + jacobian_weight * jacobian_loss
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         grad = nn.utils.clip_grad_norm_(self.dynamics.parameters(), self.grad_clip)
@@ -118,6 +143,8 @@ class WorldModelTrainer:
             raise FloatingPointError("world model loss became non-finite")
         self.optimizer.step()
         stats = dict(world_model_loss=float(loss.detach()), model_grad_norm=float(grad))
+        if jacobian_loss is not None:
+            stats["jacobian_loss"] = float(jacobian_loss.detach())
         for name, values in raw_components.items():
             mean = torch.stack(values).mean()
             stats[f"wm_raw_{name}"] = float(mean)
@@ -140,6 +167,8 @@ class BpttTrainer:
         version="v1",
         lift_weight=6.25,
         progress_weight=0.0,
+        effort_gain=None,
+        effort_limit=None,
         horizon=8,
         gamma=0.99,
         lam=0.95,
@@ -153,6 +182,7 @@ class BpttTrainer:
         self.control_offset = control_offset
         self.task, self.version = task, version
         self.lift_weight, self.progress_weight = lift_weight, progress_weight
+        self.effort_gain, self.effort_limit = effort_gain, effort_limit
         self.horizon, self.gamma, self.lam, self.grad_clip = horizon, gamma, lam, grad_clip
         self.actor_optimizer = torch.optim.Adam(actor.parameters(), lr=lr)
         self.critic_optimizer = torch.optim.Adam(critic.parameters(), lr=lr)
@@ -180,6 +210,8 @@ class BpttTrainer:
                 self.control_offset,
                 lift_weight=self.lift_weight,
                 progress_weight=self.progress_weight,
+                effort_gain=self.effort_gain,
+                effort_limit=self.effort_limit,
             )
             done = termination_probability(next_state, self.layout, self.control_offset)
             ret = ret + self.gamma**t * survival * r

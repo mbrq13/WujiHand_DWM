@@ -220,7 +220,7 @@ class WujiEnv:
     def _frame(self):
         q = self.data.qpos[3:7]
         gravity = quat_rotate_inverse(q, np.array([0.0, 0.0, -1.0]))
-        angvel = quat_rotate_inverse(q, self.data.qvel[3:6])
+        angvel = self.data.qvel[3:6].copy()
         return np.concatenate(
             [
                 self.data.qpos[self.qidx] - self.reference_q,
@@ -258,7 +258,7 @@ class WujiEnv:
     def _reward(self, action, old_tip):
         q = self._control_quat()
         local_v = quat_rotate_inverse(q, self.data.qvel[:3])
-        local_w = quat_rotate_inverse(q, self.data.qvel[3:6])
+        local_w = quat_rotate_inverse(self.control_offset, self.data.qvel[3:6])
         gravity = quat_rotate_inverse(q, np.array([0.0, 0.0, -1.0]))
         tips = self._tip_v()
         contact, palm, other = self._contact()
@@ -347,6 +347,9 @@ class WujiEnv:
         self.data.ctrl[:] = self.filtered
         for _ in range(round(self.cfg.control_dt / self.cfg.physics_dt)):
             mujoco.mj_step(self.model, self.data)
+        # mj_step integrates qpos after its forward pass; refresh derived poses,
+        # contacts and actuator forces for the state at this exact control step.
+        mujoco.mj_forward(self.model, self.data)
         reward, terms, contacts, palm = self._reward(action, old_tip)
         self.previous_action = action.copy()
         self.steps += 1

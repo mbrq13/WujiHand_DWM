@@ -12,7 +12,7 @@ import torch
 
 from .env import EnvConfig, WujiEnv
 from .kinematics import DifferentiableFingertips
-from .models import Dynamics, StateLayout, qintegrate
+from .models import DYNAMICS_VERSION, Dynamics, StateLayout, qintegrate, qrot
 
 
 def _config(run_dir):
@@ -23,7 +23,10 @@ def _env_hash(cfg):
     return hashlib.sha256(json.dumps(cfg["env"], sort_keys=True).encode()).hexdigest()
 
 
-def build_validation(run_dir, output, episodes=24, steps=64, seed_start=9000, vary_command=False):
+def build_validation(
+    run_dir, output, episodes=24, steps=64, seed_start=9000,
+    vary_command=False, kind="held_out_correlated_actions", diverse=False,
+):
     """Collect correlated random probes from settled, near-nominal claw stances."""
     cfg = _config(run_dir)
     ec = EnvConfig(**cfg["env"])
@@ -41,11 +44,17 @@ def build_validation(run_dir, output, episodes=24, steps=64, seed_start=9000, va
         rng = np.random.default_rng(seed)
         for attempt in range(1, 51):
             env.reset()
+            joint_sigma = rng.uniform(0.005, 0.03) if diverse else 0.01
             joints = np.clip(
-                env.nominal_q + rng.normal(0.0, 0.01, size=20),
+                env.nominal_q + rng.normal(0.0, joint_sigma, size=20),
                 env.limits[:, 0], env.limits[:, 1],
             )
             env.data.qpos[env.qidx] = joints
+            if diverse:
+                mujoco.mju_quatIntegrate(
+                    env.data.qpos[3:7], rng.normal(0.0, 0.025, size=3), 1.0
+                )
+                env.data.qpos[2] += rng.uniform(-0.003, 0.003)
             env.target = joints.copy()
             env.filtered = joints.copy()
             env.delay[:] = joints
@@ -73,13 +82,26 @@ def build_validation(run_dir, output, episodes=24, steps=64, seed_start=9000, va
 
         if vary_command:
             env.command[:] = [rng.uniform(0.03, 0.07), 0.0, 0.0]
+        if diverse:
+            env.data.qvel[:3] += rng.normal(0.0, 0.025, size=3)
+            env.data.qvel[3:6] += rng.normal(0.0, 0.1, size=3)
+            env.data.qvel[6:] += rng.normal(0.0, 0.15, size=20)
+            mujoco.mj_forward(env.model, env.data)
         env.phase = 0.0
         env.lift_ema[:] = 0
         env.had_contact[:] = 0
         env.history = np.tile(env._frame(), (env.cfg.history, 1))
         action = np.zeros(20)
+        rho = rng.uniform(0.70, 0.98) if diverse else 0.9
+        noise = rng.uniform(0.1, 0.4) if diverse else 0.25
+        bias = rng.normal(0.0, 0.1, size=20) if diverse else np.zeros(20)
+        active_finger = int(rng.integers(5)) if diverse else -1
         for t in range(steps):
-            action = np.clip(0.9 * action + 0.25 * rng.normal(size=20), -1, 1)
+            perturb = rng.normal(size=20)
+            if diverse and episode % 4 == 0:
+                perturb *= 0.25
+                perturb[4 * active_finger : 4 * active_finger + 4] *= 4
+            action = np.clip(rho * action + noise * perturb + (1 - rho) * bias, -1, 1)
             states[episode, t] = env.state()
             actions[episode, t] = action
             _, next_state, _, done, trunc, _ = env.step(action)
@@ -90,12 +112,13 @@ def build_validation(run_dir, output, episodes=24, steps=64, seed_start=9000, va
                 break
 
     metadata = {
-        "kind": "held_out_correlated_actions",
+        "kind": kind,
         "seed_start": seed_start,
         "episodes": episodes,
         "steps_per_episode": steps,
         "settle_steps": 25,
         "vary_command": vary_command,
+        "diverse": diverse,
         "env_sha256": _env_hash(cfg),
         "accepted_attempts": accepted_attempts,
     }
@@ -127,7 +150,7 @@ def _constant_velocity(state, layout, model, dt):
     qpos, qvel = state[..., layout.qpos], state[..., layout.qvel]
     pred[..., layout.qpos.start : layout.qpos.start + 3] = qpos[..., :3] + dt * qvel[..., :3]
     pred[..., layout.qpos.start + 3 : layout.qpos.start + 7] = qintegrate(
-        qpos[..., 3:7], qvel[..., 3:6], dt
+        qpos[..., 3:7], qrot(qpos[..., 3:7], qvel[..., 3:6]), dt
     )
     pred[..., layout.qpos.start + 7 : layout.qpos.stop] = qpos[..., 7:] + dt * qvel[..., 6:]
     pred[..., layout.tip] = model.kinematics(pred[..., layout.qpos][..., 7:]).flatten(-2)
@@ -168,6 +191,8 @@ def validate_model(run_dir, dataset, horizons=(1, 4, 8, 16, 32), max_windows=128
     if state.shape[-1] != layout.dim:
         raise ValueError("validation state layout does not match checkpoint")
     ck = torch.load(Path(run_dir) / "checkpoint.pt", map_location="cpu", weights_only=False)
+    if ck.get("dynamics_version") != DYNAMICS_VERSION:
+        raise ValueError("checkpoint uses incompatible world-model physics")
     template = WujiEnv(ec)
     model = Dynamics(
         layout,
@@ -177,6 +202,8 @@ def validate_model(run_dir, dataset, horizons=(1, 4, 8, 16, 32), max_windows=128
         ec.action_scale,
         ec.filter_hz,
         reward_version=ec.reward,
+        control_offset=template.control_offset,
+        geometry_features=cfg.get("wm_geometry_features", False),
     )
     model.load_state_dict(ck["dynamics"])
     model.eval()

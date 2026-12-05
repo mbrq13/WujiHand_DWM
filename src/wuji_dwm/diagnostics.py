@@ -5,12 +5,14 @@ import numpy as np
 import torch
 
 from .env import EnvConfig, WujiEnv
-from .models import Dynamics, StateLayout, qintegrate
+from .models import DYNAMICS_VERSION, Dynamics, StateLayout, qintegrate, qrot
 from .kinematics import DifferentiableFingertips
 
 
 def diagnose(run_dir, seeds=(2000, 2001, 2002), horizon=8):
     ck = torch.load(Path(run_dir) / "checkpoint.pt", map_location="cpu", weights_only=False)
+    if ck.get("dynamics_version") != DYNAMICS_VERSION:
+        raise ValueError("checkpoint uses incompatible world-model physics")
     cfg = ck["config"]
     ec = EnvConfig(**cfg["env"])
     layout = StateLayout(delay_steps=ec.delay_steps)
@@ -23,6 +25,8 @@ def diagnose(run_dir, seeds=(2000, 2001, 2002), horizon=8):
         ec.action_scale,
         ec.filter_hz,
         reward_version=ec.reward,
+        control_offset=template.control_offset,
+        geometry_features=cfg.get("wm_geometry_features", False),
     )
     model.load_state_dict(ck["dynamics"])
     model.eval()
@@ -96,6 +100,8 @@ def diagnose(run_dir, seeds=(2000, 2001, 2002), horizon=8):
 def diagnose_replay(run_dir, max_samples_per_group=256):
     """Measure one-step model errors by contact event on stored training transitions."""
     ck = torch.load(Path(run_dir) / "checkpoint.pt", map_location="cpu", weights_only=False)
+    if ck.get("dynamics_version") != DYNAMICS_VERSION:
+        raise ValueError("checkpoint uses incompatible world-model physics")
     cfg = ck["config"]
     ec = EnvConfig(**cfg["env"])
     layout = StateLayout(delay_steps=ec.delay_steps)
@@ -108,6 +114,8 @@ def diagnose_replay(run_dir, max_samples_per_group=256):
         ec.action_scale,
         ec.filter_hz,
         reward_version=ec.reward,
+        control_offset=template.control_offset,
+        geometry_features=cfg.get("wm_geometry_features", False),
     )
     model.load_state_dict(ck["dynamics"])
     model.eval()
@@ -146,7 +154,7 @@ def diagnose_replay(run_dir, max_samples_per_group=256):
         qvel = s[..., layout.qvel]
         pred[..., layout.qpos.start : layout.qpos.start + 3] = qpos[..., :3] + ec.control_dt * qvel[..., :3]
         pred[..., layout.qpos.start + 3 : layout.qpos.start + 7] = qintegrate(
-            qpos[..., 3:7], qvel[..., 3:6], ec.control_dt
+            qpos[..., 3:7], qrot(qpos[..., 3:7], qvel[..., 3:6]), ec.control_dt
         )
         pred[..., layout.qpos.start + 7 : layout.qpos.stop] = (
             qpos[..., 7:] + ec.control_dt * qvel[..., 6:]

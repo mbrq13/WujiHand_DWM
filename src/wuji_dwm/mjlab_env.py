@@ -189,7 +189,7 @@ class MjlabVectorEnv:
         gravity = _inverse_rotate(
             quat, torch.tensor([0.0, 0.0, -1.0], device=self.device).expand(self.n, -1)
         )
-        angular = _inverse_rotate(quat, self.sim.data.qvel[:, 3:6])
+        angular = self.sim.data.qvel[:, 3:6]
         return torch.cat(
             (
                 qpos[:, self.qidx] - self.reference_q,
@@ -281,7 +281,7 @@ class MjlabVectorEnv:
         qvel = self.sim.data.qvel
         quat = self._control_quat()
         local_v = _inverse_rotate(quat, qvel[:, :3])
-        local_w = _inverse_rotate(quat, qvel[:, 3:6])
+        local_w = _inverse_rotate(self.control_offset.expand(self.n, -1), qvel[:, 3:6])
         gravity = _inverse_rotate(
             quat, torch.tensor([0.0, 0.0, -1.0], device=self.device).expand(self.n, -1)
         )
@@ -379,6 +379,7 @@ class MjlabVectorEnv:
         self.sim.data.ctrl[:] = self.filtered
         for _ in range(self.decimation):
             self.sim.step()
+        self.sim.forward()
         self._sync()
         reward, components, contact, palm = self._reward(action, old_tip)
         self.previous_action = action

@@ -7,6 +7,9 @@ import torch
 from torch import nn
 
 
+DYNAMICS_VERSION = 3  # physical-only features and effective delayed control
+
+
 def mlp(inp: int, hidden: tuple[int, ...], out: int) -> nn.Sequential:
     """Upstream SuperMimic Linear/LayerNorm/GELU hidden blocks."""
     layers = []
@@ -117,7 +120,8 @@ def represent(state, layout: StateLayout):
             qpos[..., 2:3],
             qrot(qconj(quat), down),
             qrot(qconj(quat), qvel[..., :3]),
-            qrot(qconj(quat), qvel[..., 3:6]),
+            # MuJoCo free-joint angular qvel is already in the body frame.
+            qvel[..., 3:6],
             qpos[..., 7:],
             qvel[..., 6:],
         ],
@@ -175,6 +179,8 @@ class Dynamics(nn.Module):
         filter_hz=3.0,
         substep_coeff=0.625,
         reward_version="v1",
+        control_offset=None,
+        geometry_features=False,
     ):
         super().__init__()
         self.layout = layout
@@ -182,26 +188,74 @@ class Dynamics(nn.Module):
         self.dt, self.action_scale = dt, action_scale
         self.filter_hz, self.substep_coeff = filter_hz, substep_coeff
         self.reward_version = reward_version
+        self.geometry_features = geometry_features
+        self.register_buffer(
+            "control_offset",
+            torch.as_tensor(
+                [1.0, 0.0, 0.0, 0.0] if control_offset is None else control_offset,
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
         rep_dim = 10 + 2 * layout.joints
-        context_dim = layout.dim - (13 + 2 * layout.joints)  # controller, command, reward state
-        self.state_norm = RunningNorm(rep_dim + context_dim)
+        physical_context_dim = 15 + 7 + 2  # tip pose, contacts, friction and gain
+        self.state_norm = RunningNorm(
+            rep_dim + physical_context_dim + (5 if geometry_features else 0)
+        )
         self.action_norm = RunningNorm(layout.joints)
-        self.net = mlp(rep_dim + context_dim + layout.joints, tuple(hidden), 6 + layout.joints + 7)
+        self.net = mlp(
+            rep_dim + physical_context_dim + (5 if geometry_features else 0) + layout.joints,
+            tuple(hidden), 6 + layout.joints + 7,
+        )
 
     def features(self, state):
         L = self.layout
-        return torch.cat([represent(state, L), state[..., L.target.start :]], -1)
+        # The neural dynamics sees only physical quantities. Target, delay,
+        # filtered control, command and reward history are handled analytically.
+        features = [
+            represent(state, L),
+            state[..., L.tip],
+            state[..., L.contact.start : L.other_contact.stop],
+            state[..., L.physical_params],
+        ]
+        if self.geometry_features:
+            qpos = state[..., L.qpos]
+            gaps = self.kinematics.ground_gaps(
+                qpos[..., 7:], qpos[..., :3], nn.functional.normalize(qpos[..., 3:7], dim=-1)
+            )
+            features.append(gaps)
+        return torch.cat(features, -1)
 
-    def update_norm(self, state, action):
+    def _controller_step(self, state, action, limits=None):
+        L = self.layout
+        action = action.clamp(-1, 1)
+        target = state[..., L.target] + self.action_scale * torch.tanh(action)
+        if limits is not None:
+            target = torch.maximum(torch.minimum(target, limits[:, 1]), limits[:, 0])
+        delay = state[..., L.delay]
+        new_delay = torch.cat([delay[..., L.joints :], target], -1)
+        alpha = 1 - math.exp(-2 * math.pi * self.filter_hz * self.dt)
+        filtered = state[..., L.filtered] + alpha * (
+            new_delay[..., : L.joints] - state[..., L.filtered]
+        )
+        return action, target, new_delay, filtered
+
+    def update_norm(self, state, action, limits=None):
         self.state_norm.update(self.features(state).detach())
-        self.action_norm.update(action.detach())
+        _, _, _, filtered = self._controller_step(state, action, limits)
+        effective_error = filtered - state[..., self.layout.qpos][..., 7:]
+        self.action_norm.update(effective_error.detach())
 
     def forward(self, state, action, limits=None):
         L = self.layout
         qpos, qvel = state[..., L.qpos], state[..., L.qvel]
         quat = nn.functional.normalize(qpos[..., 3:7], dim=-1)
         rep = represent(state, L)
-        x = torch.cat([self.state_norm(self.features(state)), self.action_norm(action)], -1)
+        action, target, new_delay, filtered = self._controller_step(state, action, limits)
+        effective_error = filtered - qpos[..., 7:]
+        x = torch.cat(
+            [self.state_norm(self.features(state)), self.action_norm(effective_error)], -1
+        )
         pred = self.net(x)
         dv, dw = pred[..., :3], pred[..., 3:6]
         dj = pred[..., 6 : 6 + L.joints]
@@ -215,18 +269,7 @@ class Dynamics(nn.Module):
         next_qj = qpos[..., 7:] + self.dt * (qvel[..., 6:] + c * dj)
         if limits is not None:
             next_qj = torch.maximum(torch.minimum(next_qj, limits[:, 1]), limits[:, 0])
-        next_vel = torch.cat([qrot(quat, v_b + dv), qrot(quat, w_b + dw), qvel[..., 6:] + dj], -1)
-        action = action.clamp(-1, 1)
-        target = state[..., L.target] + self.action_scale * torch.tanh(action)
-        if limits is not None:
-            target = torch.maximum(torch.minimum(target, limits[:, 1]), limits[:, 0])
-        delay = state[..., L.delay]
-        delayed = delay[..., L.joints :]
-        new_delay = torch.cat([delayed, target], -1)
-        alpha = 1 - math.exp(-2 * math.pi * self.filter_hz * self.dt)
-        filtered = state[..., L.filtered] + alpha * (
-            new_delay[..., : L.joints] - state[..., L.filtered]
-        )
+        next_vel = torch.cat([qrot(quat, v_b + dv), w_b + dw, qvel[..., 6:] + dj], -1)
         tip = self.kinematics(next_qj).flatten(-2)
         ema = state[..., L.lift_ema].reshape(*tip.shape[:-1], 5, 2)
         phase = state[..., L.phase]
@@ -237,7 +280,9 @@ class Dynamics(nn.Module):
             next_phase = phase + 2 * math.pi * frequency * self.dt
             wrapped = next_phase >= 2 * math.pi
             phase = torch.remainder(next_phase, 2 * math.pi)
-            tip_vz = ((tip - state[..., L.tip]) / self.dt).reshape(*tip.shape[:-1], 5, 3)[..., 2]
+            tip_delta = ((tip - state[..., L.tip]) / self.dt).reshape(*tip.shape[:-1], 5, 3)
+            control_quat = qconj(self.control_offset).expand(*tip_delta.shape[:-1], 4)
+            tip_vz = qrot(control_quat, tip_delta)[..., 2]
             wave = torch.stack([torch.cos(phase) * tip_vz, -torch.sin(phase) * tip_vz], -1)
             ema = (1 - self.dt / (self.dt + 0.3)) * ema + self.dt / (self.dt + 0.3) * wave
             had = torch.maximum(torch.where(wrapped, 0, had), contact)

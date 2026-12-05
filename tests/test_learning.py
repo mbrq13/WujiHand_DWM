@@ -5,8 +5,8 @@ import math
 from tensordict import TensorDict
 
 from wuji_dwm.env import EnvConfig, WujiEnv
-from wuji_dwm.learners import BpttTrainer, WorldModelTrainer
-from wuji_dwm.models import Actor, Critic, Dynamics, StateLayout, actor_frame
+from wuji_dwm.learners import WM_LOSS_SCALES, BpttTrainer, WorldModelTrainer
+from wuji_dwm.models import Actor, Critic, Dynamics, StateLayout, actor_frame, qintegrate, qrot
 from wuji_dwm.kinematics import DifferentiableFingertips
 from wuji_dwm.replay_buffer import FieldSpec, ReplayBuffer
 from wuji_dwm.reward import reward, termination_probability
@@ -64,6 +64,25 @@ def test_world_model_supervised_and_rotations():
     assert torch.isfinite(pred).all()
 
 
+def test_world_model_can_supervise_effective_control_derivative():
+    env, layout, model, _, _, state, _, _ = setup_models()
+    action = torch.zeros(1, 20)
+    target = torch.tensor(env.step(np.zeros(20))[1])[None]
+    direction = torch.zeros(1, 20)
+    direction[0, 0] = 1
+    trainer = WorldModelTrainer(
+        model, lr=1e-3,
+        loss_weights={name: 1.0 for name in WM_LOSS_SCALES},
+    )
+    stats = trainer.update(
+        state, action, target, torch.tensor(env.limits, dtype=torch.float32),
+        jacobian_batch=(state, action, direction, torch.zeros(1, 3), 0.001),
+        jacobian_weight=0.1,
+    )
+    assert np.isfinite(stats["jacobian_loss"])
+    assert stats["model_grad_norm"] > 0
+
+
 def test_controller_memory_transition_matches_physics_interface():
     env, layout, model, _, _, state, _, _ = setup_models()
     action = torch.linspace(-0.5, 0.5, 20)[None]
@@ -78,6 +97,54 @@ def test_controller_memory_transition_matches_physics_interface():
         layout.phase,
     ):
         assert torch.allclose(predicted[..., field], physical[..., field], atol=1e-6)
+
+
+def test_delayed_action_does_not_change_first_physical_step():
+    env, layout, model, _, _, state, _, _ = setup_models()
+    limits = torch.tensor(env.limits, dtype=torch.float32)
+    positive = torch.full((1, 20), 0.4)
+    negative = -positive
+    predicted_a = model(state, positive, limits)
+    predicted_b = model(state, negative, limits)
+    torch.testing.assert_close(predicted_a[..., layout.qpos], predicted_b[..., layout.qpos])
+    torch.testing.assert_close(predicted_a[..., layout.qvel], predicted_b[..., layout.qvel])
+    torch.testing.assert_close(predicted_a[..., layout.contact], predicted_b[..., layout.contact])
+    assert not torch.equal(predicted_a[..., layout.target], predicted_b[..., layout.target])
+    a = WujiEnv()
+    b = WujiEnv()
+    physical_a = a.step(positive.squeeze(0).numpy())[1]
+    physical_b = b.step(negative.squeeze(0).numpy())[1]
+    np.testing.assert_allclose(physical_a[layout.qpos], physical_b[layout.qpos], atol=1e-7)
+    np.testing.assert_allclose(physical_a[layout.qvel], physical_b[layout.qvel], atol=1e-7)
+
+
+def test_neural_features_exclude_control_memory_and_reward_state():
+    _, layout, model, _, _, state, _, _ = setup_models()
+    altered = state.clone()
+    for field in (
+        layout.target, layout.filtered, layout.delay, layout.previous_action,
+        layout.command, layout.phase, layout.lift_ema, layout.had_contact,
+    ):
+        altered[..., field] += 0.1
+    torch.testing.assert_close(model.features(state), model.features(altered))
+    _, _, _, original_control = model._controller_step(state, torch.zeros(1, 20))
+    _, _, _, altered_control = model._controller_step(altered, torch.zeros(1, 20))
+    assert not torch.equal(original_control, altered_control)
+
+
+def test_free_joint_angular_velocity_is_local():
+    env = WujiEnv()
+    qpos = env.data.qpos.copy()
+    qpos[3:7] = np.array([0.72, 0.31, -0.28, 0.55])
+    qpos[3:7] /= np.linalg.norm(qpos[3:7])
+    qvel = np.zeros(env.model.nv)
+    qvel[3:6] = [0.4, -0.7, 0.2]
+    integrated = qpos.copy()
+    mujoco.mj_integratePos(env.model, integrated, qvel, 0.02)
+    quat = torch.tensor(qpos[3:7], dtype=torch.float64)
+    omega_local = torch.tensor(qvel[3:6], dtype=torch.float64)
+    predicted = qintegrate(quat, qrot(quat, omega_local), 0.02)
+    np.testing.assert_allclose(predicted.numpy(), integrated[3:7], atol=1e-12)
 
 
 def test_differentiable_fk_matches_mujoco():
@@ -104,9 +171,28 @@ def test_differentiable_fk_matches_mujoco():
     assert torch.allclose(analytic, numerical, atol=1e-4)
 
 
+def test_tip_collision_mesh_ground_gaps_match_mujoco():
+    env = WujiEnv()
+    kinematics = DifferentiableFingertips(env.model, env.tip_sites)
+    joint = torch.tensor(env.data.qpos[7:], dtype=torch.float64, requires_grad=True)
+    root_pos = torch.tensor(env.data.qpos[:3], dtype=torch.float64)
+    root_quat = torch.tensor(env.data.qpos[3:7], dtype=torch.float64)
+    gaps = kinematics.ground_gaps(joint, root_pos, root_quat)
+    expected = []
+    for geom in env.tip_geoms:
+        mesh = env.model.geom_dataid[geom]
+        first = env.model.mesh_vertadr[mesh]
+        count = env.model.mesh_vertnum[mesh]
+        vertices = env.model.mesh_vert[first : first + count]
+        world = vertices @ env.data.geom_xmat[geom].reshape(3, 3).T + env.data.geom_xpos[geom]
+        expected.append(world[:, 2].min())
+    np.testing.assert_allclose(gaps.detach().numpy(), expected, atol=1e-7)
+    assert torch.autograd.grad(gaps.sum(), joint)[0].abs().sum() > 0
+
+
 def test_bptt_gradients_and_frozen_model():
     env, layout, model, actor, critic, state, obs, tip = setup_models()
-    a = torch.zeros(1, 20, requires_grad=True)
+    a = torch.full((1, 20), 0.1, requires_grad=True)
     two = model(model(state, a), a)
     grad = torch.autograd.grad(two[..., layout.qpos][..., 2].sum(), a)[0]
     assert torch.isfinite(grad).all() and grad.abs().sum() > 0
@@ -157,6 +243,34 @@ def test_v2_temporal_reward_state_has_gradients():
     assert predicted[..., layout.phase].item() > 0
     assert torch.isfinite(r).all()
     assert torch.autograd.grad(r.sum(), action)[0].abs().sum() > 0
+
+
+def test_v2_imagined_reward_matches_physics_components():
+    env = WujiEnv(EnvConfig(reward="v2", progress_weight=1.0))
+    layout = StateLayout()
+    rng = np.random.default_rng(1)
+    largest = {}
+    for _ in range(40):
+        before = torch.tensor(env.state())[None]
+        action = np.clip(0.5 * rng.normal(size=20), -1, 1)
+        _, physical_state, _, done, _, info = env.step(action)
+        _, imagined = reward(
+            before, torch.tensor(physical_state)[None],
+            torch.tensor(action, dtype=torch.float32)[None], layout,
+            torch.tensor(env.nominal_tips, dtype=torch.float32),
+            version="v2", limits=torch.tensor(env.limits, dtype=torch.float32),
+            control_offset=torch.tensor(env.control_offset, dtype=torch.float32),
+            progress_weight=1.0,
+            effort_gain=torch.tensor(env.base_gain, dtype=torch.float32),
+            effort_limit=torch.tensor(env.model.actuator_forcerange, dtype=torch.float32),
+        )
+        for name, physical in info["components"].items():
+            largest[name] = max(
+                largest.get(name, 0.0), abs(float(imagined[name][0]) - float(physical))
+            )
+        if done:
+            break
+    assert max(largest.values()) < 1e-5, largest
 
 
 def test_v2_contact_history_restarts_at_each_step_cycle():
@@ -260,3 +374,36 @@ def test_replay_does_not_cross_episode_boundary():
     for _ in range(20):
         seq = replay.sample(3, 4)["state"].squeeze(-1)
         assert not ((seq[:, 0] <= 2) & (seq[:, -1] >= 3)).any()
+
+
+def test_contact_stratified_replay_keeps_valid_windows():
+    layout = StateLayout()
+    schema = {
+        "state": FieldSpec(layout.dim),
+        "next_state": FieldSpec(layout.dim),
+        "action": FieldSpec(20),
+        "terminated": FieldSpec(dtype=torch.bool),
+        "truncated": FieldSpec(dtype=torch.bool),
+    }
+    replay = ReplayBuffer(schema, buffer_size=12, num_envs=1)
+    contacts = [(1, 1), (1, 0), (0, 0), (0, 1), (1, 1), (1, 1), (1, 1), (1, 0), (0, 0)]
+    for t, (before, after) in enumerate(contacts):
+        state = torch.zeros(1, layout.dim)
+        target = state.clone()
+        state[:, 0] = t
+        target[:, 0] = t + 1
+        state[:, layout.contact.start] = before
+        target[:, layout.contact.start] = after
+        if t == 4:
+            target[:, layout.other_contact] = 1
+        replay.insert(TensorDict({
+            "state": state, "next_state": target, "action": torch.zeros(1, 20),
+            "terminated": torch.tensor([t == 5]), "truncated": torch.tensor([False]),
+        }, batch_size=[1]))
+    for _ in range(8):
+        sample = replay.sample_contact_stratified(2, 40, layout)
+        times = sample["state"][..., 0]
+        assert not ((times[:, 0] <= 5) & (times[:, 1] >= 6)).any()
+        assert not sample["terminated"][:, 0].any()
+        assert (sample["state"][..., layout.contact] !=
+                sample["next_state"][..., layout.contact]).any()

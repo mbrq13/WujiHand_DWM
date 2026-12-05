@@ -36,6 +36,7 @@ class ReplayBuffer:
         self.num_envs = num_envs
         self.device = device
         self._step = 0
+        self._contact_pools = {}
         self._storage = TensorDict(
             {
                 name: torch.zeros(
@@ -56,6 +57,73 @@ class ReplayBuffer:
         self._storage[:, self._step] = td
         self._step = (self._step + 1) % self.buffer_size
         self.num_transitions = min(self.buffer_size, self.num_transitions + 1)
+        self._contact_pools.clear()
+
+    def sample_contact_stratified(self, sequence_length: int, batch_size: int, layout):
+        """Draw valid windows across stable, liftoff, touchdown, forbidden, and fall events.
+
+        Pools are built once per replay snapshot. Done transitions can be the final
+        element of a window, but a reset can never occur inside it.
+        """
+        L, E, T, n = sequence_length, self.num_envs, self.buffer_size, self.num_transitions
+        if L > T:
+            raise ValueError(f"sequence_length {L} exceeds buffer_size {T}")
+        if n < L:
+            raise RuntimeError(f"insufficient replay for sequence length {L}")
+        if not {"state", "next_state", "action"} <= set(self._storage.keys()):
+            raise ValueError("contact sampling needs state, next_state and action")
+        key = (L, layout.dim, layout.contact.start)
+        if key not in self._contact_pools:
+            base = self._step if n == T else 0
+            slots = (base + torch.arange(T, device=self.device)) % T
+            ended = (self._storage["terminated"] | self._storage["truncated"])[:, slots]
+            c = torch.cat([ended.new_zeros(E, 1), ended.long().cumsum(1)], dim=1)
+            ages = torch.arange(T, device=self.device)
+            valid = torch.zeros((E, T), dtype=torch.bool, device=self.device)
+            valid[:, : T - L + 1] = (
+                (ages[: T - L + 1] + L <= n)
+                & (c[:, L - 1 : T] == c[:, : T - L + 1])
+            )
+            before = self._storage["state"][:, slots, layout.contact] > 0.5
+            after = self._storage["next_state"][:, slots, layout.contact] > 0.5
+            liftoff_step = (before & ~after).any(-1)
+            touchdown_step = (~before & after).any(-1)
+            target = self._storage["next_state"][:, slots]
+            forbidden_step = (
+                target[..., layout.palm_contact.start : layout.other_contact.stop] > 0.5
+            ).any(-1)
+            def present(event):
+                window = torch.zeros_like(valid)
+                for offset in range(L):
+                    window[:, : T - offset] |= event[:, offset:]
+                return window
+            fall = torch.zeros_like(valid)
+            fall[:, : T - L + 1] = ended[:, L - 1 :]
+            fall &= valid
+            touchdown = valid & present(touchdown_step) & ~fall
+            liftoff = valid & present(liftoff_step) & ~fall & ~touchdown
+            forbidden = valid & present(forbidden_step) & ~fall & ~touchdown & ~liftoff
+            stable = valid & ~(fall | touchdown | liftoff | forbidden)
+            pools = [torch.nonzero(mask) for mask in (stable, liftoff, touchdown, forbidden, fall)]
+            if not any(len(pool) for pool in pools):
+                raise RuntimeError("no valid contact windows")
+            self._contact_pools[key] = (base, pools)
+        base, pools = self._contact_pools[key]
+        fractions = (0.30, 0.25, 0.25, 0.10, 0.10)
+        counts = [int(batch_size * f) for f in fractions]
+        counts[0] += batch_size - sum(counts)
+        selected = []
+        for count, pool in zip(counts, pools):
+            if count and len(pool):
+                selected.append(pool[torch.randint(len(pool), (count,), device=self.device)])
+        missing = batch_size - sum(len(x) for x in selected)
+        if missing:
+            available = torch.cat([pool for pool in pools if len(pool)])
+            selected.append(available[torch.randint(len(available), (missing,), device=self.device)])
+        pairs = torch.cat(selected)
+        pairs = pairs[torch.randperm(batch_size, device=self.device)]
+        slots = (base + pairs[:, 1, None] + torch.arange(L, device=self.device)) % T
+        return self._storage[pairs[:, 0, None], slots]
 
     def sample_causal(
         self, sequence_length: int, batch_size: int

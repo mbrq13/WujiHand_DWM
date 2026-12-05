@@ -20,6 +20,8 @@ def reward(
     control_offset=None,
     lift_weight=6.25,
     progress_weight=0.0,
+    effort_gain=None,
+    effort_limit=None,
 ):
     """Returns per-step reward and its named components in Torch."""
     L = layout
@@ -57,9 +59,17 @@ def reward(
         width = limits[:, 1] - limits[:, 0]
         margin = torch.minimum((joints - limits[:, 0]) / width, (limits[:, 1] - joints) / width)
         joint_limit = -0.1 * torch.relu(0.05 - margin).square().sum(-1)
-    effort = -2.5e-5 * (
-        next_state[..., L.filtered] - next_state[..., L.qpos][..., 7:]
-    ).square().sum(-1)
+    position_error = next_state[..., L.filtered] - next_state[..., L.qpos][..., 7:]
+    if effort_gain is None:
+        actuator_force = position_error
+    else:
+        gain_scale = next_state[..., L.physical_params][..., 1:2]
+        actuator_force = effort_gain * gain_scale * position_error
+        if effort_limit is not None:
+            actuator_force = torch.maximum(
+                torch.minimum(actuator_force, effort_limit[:, 1]), effort_limit[:, 0]
+            )
+    effort = -2.5e-5 * actuator_force.square().sum(-1)
     palm = -next_state[..., L.palm_contact].squeeze(-1)
     other = -next_state[..., L.other_contact].squeeze(-1)
     terms = dict(
@@ -90,7 +100,7 @@ def reward(
         ema = next_state[..., L.lift_ema].reshape(*next_state.shape[:-1], 5, 2)
         amp = torch.linalg.vector_norm(ema, dim=-1)
         u = ((amp - 0.005) / 0.010).clamp(0, 1)
-        swing_gate = (1 - contact) * torch.sigmoid((speed[..., None] - 0.02) / 0.005)
+        swing_gate = (1 - contact) * (speed[..., None] >= 0.02)
         terms["lift"] = lift_weight * (
             swing_gate * next_state[..., L.had_contact] * u.square() * (3 - 2 * u)
         ).sum(-1)
@@ -98,9 +108,7 @@ def reward(
         direction = (tip_v[..., :2] * command[..., None, :2]).sum(-1) / speed[..., None].clamp(
             min=1e-6
         )
-        terms["direction"] = -0.5 * (swing_gate * torch.nn.functional.softplus(-direction * 10) / 10).sum(
-            -1
-        )
+        terms["direction"] = -0.5 * (swing_gate * torch.relu(-direction)).sum(-1)
         terms["vertical_velocity"] = -2 * velocity_v[..., 2].square()
         terms["roll_pitch_rate"] = -0.05 * angular_v[..., :2].square().sum(-1)
     return 0.02 * sum(terms.values()), terms

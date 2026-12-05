@@ -16,7 +16,7 @@ from tensordict import TensorDict
 
 from .env import CpuVectorEnv, EnvConfig, WujiEnv
 from .learners import BpttTrainer, PPOTrainer, WorldModelTrainer
-from .models import Actor, Critic, Dynamics, StateLayout
+from .models import DYNAMICS_VERSION, Actor, Critic, Dynamics, StateLayout
 from .kinematics import DifferentiableFingertips
 from .replay_buffer import FieldSpec, ReplayBuffer
 
@@ -179,6 +179,8 @@ def train(
         action_scale=env_cfg.action_scale,
         filter_hz=env_cfg.filter_hz,
         reward_version=env_cfg.reward,
+        control_offset=env.reference.control_offset,
+        geometry_features=cfg.get("wm_geometry_features", False),
     ).to(learner_device)
     wm = WorldModelTrainer(
         dynamics,
@@ -206,6 +208,13 @@ def train(
         version=env_cfg.reward,
         lift_weight=env_cfg.lift_weight,
         progress_weight=env_cfg.progress_weight,
+        effort_gain=torch.as_tensor(
+            env.reference.base_gain, dtype=torch.float32, device=learner_device
+        ),
+        effort_limit=torch.as_tensor(
+            env.reference.model.actuator_forcerange.copy(),
+            dtype=torch.float32, device=learner_device,
+        ),
         horizon=cfg.get("horizon", 8),
         gamma=cfg.get("gamma", 0.99),
         lam=cfg.get("lam", 0.95),
@@ -227,6 +236,8 @@ def train(
     if resume:
         run_dir = root / resume
         checkpoint = torch.load(run_dir / "checkpoint.pt", map_location="cpu", weights_only=False)
+        if checkpoint.get("dynamics_version") != DYNAMICS_VERSION:
+            raise ValueError("checkpoint uses incompatible world-model physics; start a new run")
         if checkpoint["config"] != cfg or checkpoint["seed"] != seed:
             raise ValueError("resume config or seed mismatch")
         actor.load_state_dict(checkpoint["actor"])
@@ -286,6 +297,7 @@ def train(
                 actor=actor.state_dict(),
                 critic=critic.state_dict(),
                 dynamics=dynamics.state_dict(),
+                dynamics_version=DYNAMICS_VERSION,
                 wm_optimizer=wm.optimizer.state_dict(),
                 actor_optimizer=bptt.actor_optimizer.state_dict(),
                 critic_optimizer=bptt.critic_optimizer.state_dict(),
@@ -469,8 +481,14 @@ def train(
         elif method in {"dwm", "wm"} and physical_steps >= cfg.get("warmup_steps", 128):
             wm_start = time.monotonic()
             for _ in range(int(cfg.get("wm_batches", 2))):
-                sample = replay.sample(
-                    int(cfg.get("wm_horizon", 1)), int(cfg.get("wm_batch_size", 32))
+                sample = (
+                    replay.sample_contact_stratified(
+                        int(cfg.get("wm_horizon", 1)), int(cfg.get("wm_batch_size", 32)), L
+                    )
+                    if cfg.get("wm_stratified_replay", False)
+                    else replay.sample(
+                        int(cfg.get("wm_horizon", 1)), int(cfg.get("wm_batch_size", 32))
+                    )
                 )
                 stats.update(
                     wm.update(

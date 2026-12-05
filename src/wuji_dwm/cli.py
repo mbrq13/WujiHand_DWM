@@ -126,7 +126,16 @@ def main():
     bv.add_argument("--output", required=True)
     bv.add_argument("--episodes", type=int, default=24)
     bv.add_argument("--steps", type=int, default=64)
+    bv.add_argument("--seed-start", type=int, default=9000)
     bv.add_argument("--vary-command", action="store_true")
+    be = sub.add_parser("build-experience")
+    be.add_argument("run_dir")
+    be.add_argument("--output", required=True)
+    be.add_argument("--episodes", type=int, default=96)
+    be.add_argument("--steps", type=int, default=64)
+    be.add_argument("--seed-start", type=int, default=100)
+    be.add_argument("--vary-command", action="store_true")
+    be.add_argument("--diverse", action="store_true")
     vm = sub.add_parser("validate-model")
     vm.add_argument("run_dir")
     vm.add_argument("--dataset", required=True)
@@ -188,11 +197,15 @@ def main():
 
         result = diagnose_replay(a.run_dir) if a.replay else diagnose(a.run_dir, horizon=a.horizon)
         print(json.dumps(result, indent=2))
-    elif a.command == "build-validation":
+    elif a.command in {"build-validation", "build-experience"}:
         from .validation import build_validation
 
         print(json.dumps(build_validation(
-            a.run_dir, a.output, a.episodes, a.steps, vary_command=a.vary_command
+            a.run_dir, a.output, a.episodes, a.steps, seed_start=a.seed_start,
+            vary_command=a.vary_command,
+            kind=("training_correlated_actions" if a.command == "build-experience"
+                  else "held_out_correlated_actions"),
+            diverse=(a.command == "build-experience" and a.diverse),
         ), indent=2))
     elif a.command == "validate-model":
         from .validation import validate_model
