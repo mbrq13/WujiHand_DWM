@@ -234,7 +234,7 @@ class MjlabVectorEnv:
 
     def reset(self) -> tuple[np.ndarray, np.ndarray]:
         self.sim.reset()
-        self.sim.data.qpos[:, self.qidx] = self.nominal_q
+        self.sim.data.qpos[:, self.qidx] = self.reference_q
         self.sim.forward()
         self._sync()
         self.target = self.nominal_q.expand(self.n, -1).clone()
@@ -257,7 +257,7 @@ class MjlabVectorEnv:
         ids = torch.as_tensor(np.flatnonzero(done), dtype=torch.long, device=self.device)
         if ids.numel():
             self.sim.reset(ids)
-            self.sim.data.qpos[ids[:, None], self.qidx[None, :]] = self.nominal_q
+            self.sim.data.qpos[ids[:, None], self.qidx[None, :]] = self.reference_q
             self.sim.forward()
             self._sync()
             self.target[ids] = self.nominal_q

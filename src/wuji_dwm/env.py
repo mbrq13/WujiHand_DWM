@@ -177,7 +177,7 @@ class WujiEnv:
         self.model.actuator_gainprm[:, 0] = self.base_gain * self.gain_scale
         self.model.actuator_biasprm[:, 1] = self.base_bias * self.gain_scale
         self.data.qpos[:] = self.model.qpos0
-        self.data.qpos[self.qidx] = self.nominal_q
+        self.data.qpos[self.qidx] = self.reference_q
         self.data.qvel[:] = 0
         self.data.ctrl[:] = self.nominal_q
         self.command = self._sample_command()

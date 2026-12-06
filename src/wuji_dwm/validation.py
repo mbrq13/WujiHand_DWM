@@ -10,7 +10,7 @@ import mujoco
 import numpy as np
 import torch
 
-from .env import EnvConfig, WujiEnv
+from .env import STANCE, EnvConfig, WujiEnv
 from .kinematics import DifferentiableFingertips
 from .models import DYNAMICS_VERSION, Dynamics, StateLayout, qintegrate, qrot
 
@@ -120,6 +120,8 @@ def build_validation(
         "vary_command": vary_command,
         "diverse": diverse,
         "env_sha256": _env_hash(cfg),
+        "stance_sha256": hashlib.sha256(STANCE.read_bytes()).hexdigest(),
+        "nominal_stance_candidate": json.loads(STANCE.read_text()).get("search_candidate_index"),
         "accepted_attempts": accepted_attempts,
     }
     output = Path(output)
@@ -181,6 +183,12 @@ def validate_model(run_dir, dataset, horizons=(1, 4, 8, 16, 32), max_windows=128
         metadata = json.loads(str(data["metadata"]))
         if metadata["env_sha256"] != _env_hash(cfg):
             raise ValueError("validation environment does not match checkpoint configuration")
+        stance_hash = metadata.get("stance_sha256")
+        if (
+            stance_hash is not None
+            and stance_hash != hashlib.sha256(STANCE.read_bytes()).hexdigest()
+        ):
+            raise ValueError("validation data uses a different nominal stance")
         state = torch.from_numpy(data["state"].copy())
         next_state = torch.from_numpy(data["next_state"].copy())
         action = torch.from_numpy(data["action"].copy())

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from wuji_dwm.env import EnvConfig, WujiEnv
+from wuji_dwm.env import STANCE, EnvConfig, WujiEnv
 from wuji_dwm.kinematics import DifferentiableFingertips
 from wuji_dwm.learners import WM_LOSS_SCALES, WorldModelTrainer
 from wuji_dwm.models import DYNAMICS_VERSION, Dynamics, StateLayout
@@ -125,6 +126,11 @@ def run(template_run, train_data, validation_data, output, steps=300, batch_size
         raise ValueError("validation data must be held out")
     if train_meta["env_sha256"] != val_meta["env_sha256"]:
         raise ValueError("training and validation environments differ")
+    if train_meta.get("stance_sha256") != val_meta.get("stance_sha256"):
+        raise ValueError("training and validation stances differ")
+    stance_hash = train_meta.get("stance_sha256")
+    if stance_hash is not None and stance_hash != hashlib.sha256(STANCE.read_bytes()).hexdigest():
+        raise ValueError("experience data uses a different nominal stance")
     train_seeds = set(range(train_meta["seed_start"], train_meta["seed_start"] + train_meta["episodes"]))
     val_seeds = set(range(val_meta["seed_start"], val_meta["seed_start"] + val_meta["episodes"]))
     if train_seeds & val_seeds:

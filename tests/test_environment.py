@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import mujoco
 from scipy.spatial import ConvexHull
@@ -64,10 +66,33 @@ def test_nominal_stance_remains_fingertip_supported_for_full_episode():
     support_margin = -np.max(support_hull.equations[:, :2] @ com_xy + support_hull.equations[:, 2])
     assert support_margin > 0.025
     tips = env.data.site_xpos[env.tip_sites]
-    palm_x = env.data.xpos[env.palm_body, 0]
-    assert np.all(tips[1:4, 0] > palm_x + 0.05)
-    assert tips[0, 0] < min(tips[1:4, 0]) - 0.04  # rear thumb strut
-    assert tips[4, 0] < min(tips[1:3, 0]) - 0.05
+    distal = [
+        mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, f"finger{i}_link4")
+        for i in range(2, 6)
+    ]
+    direction = env.data.xpos[distal].mean(axis=0) - env.data.xpos[env.palm_body]
+    yaw = math.atan2(direction[1], direction[0])
+    rotation = np.array([[math.cos(yaw), -math.sin(yaw)], [math.sin(yaw), math.cos(yaw)]])
+    tip_v = (tips[:, :2] - env.data.xpos[env.palm_body, :2]) @ rotation
+    assert np.all(tip_v[1:4, 0] > 0.07)
+    assert max(tip_v[[0, 4], 0]) < min(tip_v[1:4, 0]) - 0.025
+    assert tip_v[1, 1] - tip_v[2, 1] > 0.018
+    assert tip_v[2, 1] - tip_v[3, 1] > 0.018
+    assert tip_v[0, 1] - tip_v[4, 1] > 0.07
+    assert env.nominal_q[18] > 0.1 and env.nominal_q[19] > 0.1  # flexed little finger
+    assert env.limits[5, 1] - env.nominal_q[5] > 0.08  # index abduction reserve
+    for finger in (2, 3, 4):
+        chain_x = []
+        for link in (1, 2, 3, 4):
+            body = mujoco.mj_name2id(
+                env.model, mujoco.mjtObj.mjOBJ_BODY, f"finger{finger}_link{link}"
+            )
+            chain_x.append(
+                (env.data.xpos[body, :2] - env.data.xpos[env.palm_body, :2]) @ rotation[:, 0]
+            )
+        tip_x = tip_v[finger - 1, 0]
+        assert tip_x > chain_x[0] + 0.005
+        assert max(chain_x[2:]) > tip_x + 0.008  # distal chain curves back inward
 
 
 def test_claw_stance_recovers_five_contacts_after_small_lateral_push():

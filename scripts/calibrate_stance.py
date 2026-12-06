@@ -31,7 +31,10 @@ def main() -> dict:
     if support_fingers | lifted_fingers != set(range(1, 6)) or support_fingers & lifted_fingers:
         raise ValueError("support and lifted fingers must partition fingers 1-5")
     mujoco.mj_resetData(model, data)
-    data.qpos[qidx] = target
+    initial = np.asarray(stance.get("settled_joint_positions_rad", target), dtype=np.float64)
+    if initial.shape != (20,):
+        raise ValueError("stance requires twenty settled joint positions")
+    data.qpos[qidx] = initial
     data.ctrl[:] = target
     mujoco.mj_forward(model, data)
     ground = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "ground")
@@ -92,6 +95,9 @@ def main() -> dict:
     ]
     stance.update(
         settle_seconds=duration,
+        palm_position_m=data.qpos[:3].tolist(),
+        palm_height_m=float(data.qpos[2]),
+        palm_quat_wxyz=root_quat.tolist(),
         settled_root_pos_m=data.qpos[:3].tolist(),
         settled_root_quat_wxyz=root_quat.tolist(),
         settled_joint_positions_rad=data.qpos[qidx].tolist(),

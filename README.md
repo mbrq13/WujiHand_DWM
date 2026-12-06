@@ -24,7 +24,14 @@ uv run wuji-dwm smoke --steps 100
 uv run python scripts/view_hand.py
 uv run python scripts/pose_editor.py
 uv run python scripts/pose_editor.py --load outputs/manual_stance.json
-uv run python scripts/calibrate_stance.py  # reproduce the four-second stance reference
+uv run python scripts/search_morphology.py --count 768
+MUJOCO_GL=egl uv run python scripts/render_morphology.py 528 302 564
+uv run python scripts/refine_nominal_stance.py --select 10
+uv run python scripts/render_lateral_profiles.py
+uv run python scripts/prepare_assets.py
+uv run python scripts/calibrate_stance.py  # settle for four seconds and update the control frame
+uv run python scripts/prepare_assets.py  # synchronize the generated MJCF root with calibration
+uv run python scripts/validate_nominal_stance.py
 uv run wuji-dwm benchmark --steps 1000
 uv run --extra gpu python scripts/mjlab_smoke.py --device cpu --num-envs 2 --steps 20
 uv run wuji-dwm train --config smoke --seed 42
@@ -39,7 +46,7 @@ uv run wuji-dwm export outputs/runs/RUN_ID --output outputs/checkpoints/RUN_ID_a
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q
 ```
 
-Local training defaults to independent CPU MuJoCo environments. Set `sim_backend: mjlab_warp` and `sim_device: cpu` in a copied experiment YAML to exercise batched MJLab physics locally; short online DWM, PPO, and V2 randomized runs completed with this path. The starting pose uses the user's saved claw-shaped hand, with only finger 4's base joint adjusted to bring its tip down. All five fingertips touch the ground at reset, including the rear thumb and little finger, while the three middle fingers remain forward along world +X. It completed a 20-second zero-action episode with all five contacts in CPU MuJoCo and less than 1 mm root drift. The generated scene uses a checkerboard floor to show the contact plane. `scripts/calibrate_stance.py` reproduces the four-second settling and stance-aligned control frame. This simulated stance lacks the paper's payload and measured actuator calibration; it is not a learned controller. The 20-joint policy observation follows the paper's 8-frame, 49-value history (392 values). The privileged world-model state has 196 values, including controller delay/filter state, reward history, palm and other-link contacts, and randomized physical parameters.
+Local training defaults to independent CPU MuJoCo environments. Set `sim_backend: mjlab_warp` and `sim_device: cpu` in a copied experiment YAML to exercise batched MJLab physics locally; short online DWM, PPO, and V2 randomized runs completed with this path. The [optimized claw stance](docs/STANCE_OPTIMIZATION.md) retains a rear thumb and flexed little finger, with three forward, inward-curved digits. It uses five effective fingertip contacts at reset, completed a 20-second fixed-target episode with 0.173 mm root drift, and passed individual lift and replant probes for all five fingers. A local refinement of candidate 302 improved index abduction reserve from 0.015 to 0.095 rad and enabled a forward index replant while retaining all five contacts. The four-second calibration records settled root and joint positions, then derives the stance-aligned control frame and footprint. This simulated stance lacks the paper's payload and measured actuator calibration; it is not a learned controller. The 20-joint policy observation follows the paper's 8-frame, 49-value history (392 values). The privileged world-model state has 196 values, including controller delay/filter state, reward history, palm and other-link contacts, and randomized physical parameters.
 
 To set your own initial pose, run `uv run python scripts/pose_editor.py` and click its MuJoCo window. The editor starts paused so joint edits move the hand immediately. Drag the actuator sliders in the left **Control** panel, or select a joint with LEFT/RIGHT or `[`/`]` and change it with UP/DOWN or J/K. Move the initial root with I/M (world X), U/O (world Y), and T/G (height); rotate it with Q/E, A/D, and Z/X. Press SPACE to run or pause physics, R to reset to the edited initial pose, and S to save joints and root to ignored `outputs/manual_stance.json`. Reopen it with `uv run python scripts/pose_editor.py --load outputs/manual_stance.json`. The editor drives position actuators directly, without the policy's delay/filter pipeline.
 
