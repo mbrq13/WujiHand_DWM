@@ -1,0 +1,64 @@
+method: dmo
+num_envs: 256
+sim_backend: mjlab_warp
+sim_device: cuda:0
+learner_device: cuda:0
+env:
+  task: forward
+  reward: v2
+  episode_seconds: 20.0
+  command: [0.05, 0.0, 0.0]
+  domain_randomization: false
+  yaw_weight: 0.0
+  progress_weight: 1.0
+actor_hidden: [512, 256, 128]
+critic_hidden: [256, 128, 64]
+model_hidden: [512, 512, 256]
+wm_geometry_features: true
+wm_stratified_replay: true
+wm_loss_weights:
+  root_position: 1.0
+  root_orientation: 1.0
+  joint_position: 1.0
+  base_linear_velocity: 2.0
+  base_angular_velocity: 1.0
+  joint_velocity: 1.0
+  tip_position: 1.0
+  tip_contact: 0.5
+  tip_force: 0.5
+  forbidden_contact: 1.0
+replay_capacity: 512
+warmup_steps: 4096
+normalizer_freeze_steps: 16384
+warmup_action_limit: 0.35
+exploration_std: 0.12
+exploration_rho: 0.94
+wm_batch_size: 256
+wm_batches: 4
+wm_horizon: 4
+actor_batch_size: 128
+horizon: 16
+max_horizon: 32
+horizon_32_after_iteration: 100
+policy_probe_interval: 25
+rollback_to_best: false
+speed_gated_horizon: false
+rollout_steps: 4
+max_physical_steps: 10000000
+max_iterations: 10000
+max_runtime_seconds: 1650
+evaluation_interval: 50
+checkpoint_interval: 50
+gamma: 0.99
+lam: 0.95
+grad_clip: 1.0
+logging_backend: local
+pretrained_world_model: /results/artifacts/manual_wm_pretrain/checkpoint.pt
+jacobian_experience: /results/artifacts/experience/manual_train_64k.npz
+jacobian_labels: /results/artifacts/experience/manual_jacobian_labels.npz
+jacobian_label_batch_size: 32
+jacobian_weight: 0.05
+artifact_sha256:
+  pretrained_world_model: d6f52569757756dd2957c99bb619acca22033ec5b63e49980771351d4e1a729c
+  jacobian_experience: 4a245eca3c6544033b8a9e0fb4b16a0506cfb062b57db9c5d0b768d5a996c6d1
+  jacobian_labels: b28c1bc4011f7f96347b7ca7007fcc0ec3bcfcf13ab5b96379469f0f15038641

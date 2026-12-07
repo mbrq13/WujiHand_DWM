@@ -59,6 +59,8 @@ class MjlabVectorEnv:
             model=self.model,
             device=device,
         )
+        if self.device.type == "cuda" and not self.sim.wp_device.is_cuda:
+            raise RuntimeError("MuJoCo Warp did not initialize on CUDA")
         if cfg.domain_randomization:
             self.sim.expand_model_fields(("geom_friction", "actuator_gainprm", "actuator_biasprm"))
             self.default_geom_friction = self.sim.get_default_field("geom_friction")
@@ -174,20 +176,18 @@ class MjlabVectorEnv:
         normal_force = torch.where(valid & (contacts.dim == 3), normal_force, 0)
         for finger in range(5):
             mask = valid & (other_geom == self.tip_geoms[finger])
-            tip[:, finger].index_add_(0, world[mask], torch.ones_like(world[mask], dtype=tip.dtype))
-            tip_force[:, finger].index_add_(0, world[mask], normal_force[mask])
+            tip[:, finger].scatter_add_(0, safe_world, mask.to(tip.dtype))
+            tip_force[:, finger].scatter_add_(0, safe_world, torch.where(mask, normal_force, 0))
         tip.clamp_(0, 1)
         palm = torch.zeros(self.n, dtype=torch.float32, device=self.device)
         palm_mask = valid & (body == self.palm_body)
-        palm.index_add_(0, world[palm_mask], torch.ones_like(world[palm_mask], dtype=palm.dtype))
+        palm.scatter_add_(0, safe_world, palm_mask.to(palm.dtype))
         palm.clamp_(0, 1)
         other = torch.zeros_like(palm)
         other_mask = valid & (body != self.palm_body)
         for finger_geom in self.tip_geoms:
             other_mask &= other_geom != finger_geom
-        other.index_add_(
-            0, world[other_mask], torch.ones_like(world[other_mask], dtype=other.dtype)
-        )
+        other.scatter_add_(0, safe_world, other_mask.to(other.dtype))
         other.clamp_(0, 1)
         return tip, tip_force, palm, other
 
@@ -238,14 +238,16 @@ class MjlabVectorEnv:
             dim=-1,
         )
 
-    def _outputs(self) -> tuple[np.ndarray, np.ndarray]:
+    def _outputs(self, tensor=False):
+        if tensor:
+            return self.history.flatten(1).clone(), self._state()
         obs = self.history.flatten(1).detach().cpu().numpy().copy()
         state = self._state().detach().cpu().numpy().copy()
         if obs.shape != (self.n, self.obs_dim) or state.shape != (self.n, self.state_dim):
             raise RuntimeError("MJLab observation or state layout mismatch")
         return obs, state
 
-    def reset(self) -> tuple[np.ndarray, np.ndarray]:
+    def reset(self, tensor=False):
         self.sim.reset()
         self.sim.data.qpos[:, self.qidx] = self.reference_q
         self.target = self.nominal_q.expand(self.n, -1).clone()
@@ -264,7 +266,49 @@ class MjlabVectorEnv:
         self.sim.forward()
         self._sync()
         self.history = self._frame()[:, None].repeat(1, self.cfg.history, 1)
-        return self._outputs()
+        return self._outputs(tensor)
+
+    def restore_states(self, state: torch.Tensor, obs: torch.Tensor, warmstart=None, steps=None):
+        """Restore a replay batch without staging physical/controller state on CPU."""
+        from .models import StateLayout
+
+        if state.shape[0] != self.n or obs.shape != (self.n, self.obs_dim):
+            raise ValueError("replay batch shape does not match vector environment")
+        L = StateLayout(delay_steps=self.cfg.delay_steps)
+        state = state.to(self.device)
+        self.sim.reset()
+        self.sim.data.qpos[:] = state[:, L.qpos]
+        self.sim.data.qvel[:] = state[:, L.qvel]
+        self.sim.data.qacc_warmstart[:] = (
+            torch.zeros_like(self.sim.data.qacc_warmstart)
+            if warmstart is None else warmstart.to(self.device)
+        )
+        self.target = state[:, L.target].clone()
+        self.filtered = state[:, L.filtered].clone()
+        self.delay = state[:, L.delay].reshape(self.n, self.cfg.delay_steps + 1, 20).clone()
+        self.previous_action = state[:, L.previous_action].clone()
+        self.command = state[:, L.command].clone()
+        self.phase = state[:, L.phase].flatten().clone()
+        self.lift_ema = state[:, L.lift_ema].reshape(self.n, 5, 2).clone()
+        self.had_contact = state[:, L.had_contact].clone()
+        self.friction_scale = state[:, L.physical_params.start].clone()
+        self.gain_scale = state[:, L.physical_params.start + 1].clone()
+        self.steps = (
+            torch.zeros(self.n, dtype=torch.int32, device=self.device)
+            if steps is None else steps.to(self.device, dtype=torch.int32).clone()
+        )
+        self.history = obs.to(self.device).reshape(self.n, self.cfg.history, -1).clone()
+        self.sim.data.ctrl[:] = self.filtered
+        if self.cfg.domain_randomization:
+            ids = torch.arange(self.n, device=self.device)
+            self.sim.model.geom_friction[ids[:, None], self.tip_geoms[None, :], :] = (
+                self.default_geom_friction[self.tip_geoms][None] * self.friction_scale[:, None, None]
+            )
+            self.sim.model.actuator_gainprm[ids, :, 0] = self.default_gainprm[:, 0][None] * self.gain_scale[:, None]
+            self.sim.model.actuator_biasprm[ids, :, 1] = self.default_biasprm[:, 1][None] * self.gain_scale[:, None]
+        self.sim.forward()
+        self._sync()
+        return self._outputs(tensor=True)
 
     def snapshot(self):
         names = ("qpos", "qvel", "qacc_warmstart", "time", "ctrl")
@@ -293,8 +337,8 @@ class MjlabVectorEnv:
         self._sync()
         return self._outputs()
 
-    def reset_done(self, done: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        ids = torch.as_tensor(np.flatnonzero(done), dtype=torch.long, device=self.device)
+    def reset_done(self, done: np.ndarray, tensor=False):
+        ids = torch.where(torch.as_tensor(done, device=self.device))[0]
         if ids.numel():
             self.sim.reset(ids)
             self.sim.data.qpos[ids[:, None], self.qidx[None, :]] = self.reference_q
@@ -312,7 +356,7 @@ class MjlabVectorEnv:
             self.sim.forward()
             self._sync()
             self.history[ids] = self._frame()[ids, None].repeat(1, self.cfg.history, 1)
-        return self._outputs()
+        return self._outputs(tensor)
 
     def _reward(
         self, action: torch.Tensor, old_tip: torch.Tensor, old_joint_velocity: torch.Tensor
@@ -405,7 +449,7 @@ class MjlabVectorEnv:
         reward = self.cfg.control_dt * sum(components.values())
         return reward, components, contact, palm
 
-    def step(self, actions: np.ndarray):
+    def step(self, actions: np.ndarray, tensor=False):
         action = torch.as_tensor(actions, dtype=torch.float32, device=self.device)
         if action.shape != (self.n, 20):
             raise ValueError(f"expected actions {(self.n, 20)}, got {tuple(action.shape)}")
@@ -445,7 +489,9 @@ class MjlabVectorEnv:
         if self.cfg.task == "recovery":
             terminated = torch.zeros_like(terminated)
         truncated = self.steps >= round(self.cfg.episode_seconds / self.cfg.control_dt)
-        obs, state = self._outputs()
+        obs, state = self._outputs(tensor)
+        if tensor:
+            return obs, state, reward, terminated, truncated, components
         reward_np = reward.detach().cpu().numpy().copy()
         terminated_np = terminated.detach().cpu().numpy().copy()
         truncated_np = truncated.detach().cpu().numpy().copy()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 
 import torch
 from torch import nn
@@ -40,6 +41,18 @@ def gae_returns(values, last_value, rewards, dones, gamma=0.99, lam=0.95):
         out[t] = advantage + values[t]
         next_value = values[t]
     return out
+
+
+def physical_gae_targets(values, successor, rewards, terminated, truncated, gamma=0.99, lam=0.95):
+    """Bootstrap a time limit from its real successor, never from a physical fall."""
+    advantage = torch.zeros_like(values[0])
+    targets = torch.empty_like(values)
+    for t in reversed(range(len(values))):
+        done = terminated[t] | truncated[t]
+        delta = rewards[t] + gamma * (~terminated[t]).float() * successor[t] - values[t]
+        advantage = delta + gamma * lam * (~done).float() * advantage
+        targets[t] = values[t] + advantage
+    return targets
 
 
 class WorldModelTrainer:
@@ -263,11 +276,119 @@ class BpttTrainer:
 class DmoTrainer:
     """Physical MuJoCo forward, learned dynamics and reward backward."""
 
-    def __init__(self, bptt: BpttTrainer, env_config, batch_size=8):
+    def __init__(self, bptt: BpttTrainer, env_config, batch_size=8, backend="cpu", sim_device="cpu"):
         from .env import WujiEnv
 
         self.bptt = bptt
-        self.envs = [WujiEnv(env_config, seed=21000 + i) for i in range(batch_size)]
+        self.vector = None
+        if backend == "mjlab_warp":
+            from .mjlab_env import MjlabVectorEnv
+            self.vector = MjlabVectorEnv(batch_size, env_config, seed=21000, device=sim_device)
+            self.envs = []
+        else:
+            self.envs = [WujiEnv(env_config, seed=21000 + i) for i in range(batch_size)]
+
+    def _update_vector(self, initial_state, initial_obs, limits, warmstart=None, steps=None):
+        """Physical batched forward and model-only backward on the same states."""
+        b, env = self.bptt, self.vector
+        if initial_state.device != env.device:
+            raise ValueError("DMO learner and physical vector must share a device")
+        state, obs = initial_state.detach(), initial_obs.detach()
+        env.restore_states(state, obs, warmstart, steps)
+        b.dynamics.eval().requires_grad_(False)
+        b.critic.eval().requires_grad_(False)
+        count = state.shape[0]
+        alive = torch.ones(count, device=state.device)
+        actor_return = torch.zeros_like(alive)
+        states, next_states, rewards, terminations, truncations, masks = [], [], [], [], [], []
+        disagreement = torch.zeros((), device=state.device)
+        physical_forward_seconds = 0.0
+        for t in range(b.horizon):
+            mask = alive
+            action = b.actor(obs)
+            forward_start = time.monotonic()
+            _, physical_next, real_reward, terminated, truncated, _ = env.step(action.detach(), tensor=True)
+            physical_forward_seconds += time.monotonic() - forward_start
+            predicted = b.dynamics(state, action, limits)
+            swapped = physical_next.detach() + predicted - predicted.detach()
+            surrogate, _ = reward(
+                state, swapped, action, b.layout, b.nominal_tip,
+                b.task, b.version, limits, b.nominal_height, b.control_offset,
+                lift_weight=b.lift_weight, progress_weight=b.progress_weight,
+                yaw_weight=b.yaw_weight, effort_gain=b.effort_gain,
+                effort_limit=b.effort_limit,
+            )
+            differentiable_reward = real_reward.detach() + surrogate - surrogate.detach()
+            actor_return = actor_return + (b.gamma ** t) * mask * differentiable_reward
+            # A time limit has a valid physical successor for bootstrap; a fall does not.
+            time_limit = truncated & ~terminated
+            actor_return = actor_return + (b.gamma ** (t + 1)) * mask * time_limit.float() * b.critic(swapped)
+            states.append(state.detach())
+            next_states.append(physical_next.detach())
+            rewards.append(real_reward.detach())
+            terminations.append(terminated)
+            truncations.append(truncated)
+            masks.append(mask)
+            disagreement = disagreement + mask.dot(
+                (predicted[..., b.layout.qvel] - physical_next[..., b.layout.qvel]).square().mean(-1).sqrt().detach()
+            )
+            alive = mask * (~(terminated | truncated)).float()
+            state = torch.where(alive[:, None].bool(), swapped, swapped.detach())
+            frame = actor_frame(state, b.layout, b.nominal_q)
+            obs = torch.cat((obs[..., frame.shape[-1]:], frame), dim=-1)
+            obs = torch.where(alive[:, None].bool(), obs, obs.detach())
+        horizon_return = actor_return.detach().mean()
+        bootstrap = (b.gamma ** b.horizon) * alive * b.critic(state)
+        actor_loss = -(actor_return + bootstrap).mean()
+        b.actor_optimizer.zero_grad(set_to_none=True)
+        backward_start = time.monotonic()
+        actor_loss.backward()
+        if state.device.type == "cuda":
+            torch.cuda.synchronize(state.device)
+        actor_backward_seconds = time.monotonic() - backward_start
+        grad = nn.utils.clip_grad_norm_(b.actor.parameters(), b.grad_clip)
+        if not bool(torch.isfinite(actor_loss) & torch.isfinite(grad)):
+            raise FloatingPointError("DMO gradient is non-finite")
+        b.actor_optimizer.step()
+        b.critic.train().requires_grad_(True)
+        critic_start = time.monotonic()
+        states = torch.stack(states)
+        next_states = torch.stack(next_states)
+        rewards = torch.stack(rewards)
+        terminated = torch.stack(terminations)
+        truncated = torch.stack(truncations)
+        masks = torch.stack(masks)
+        with torch.no_grad():
+            values = b.critic(states)
+            successor = b.critic(next_states)
+            targets = physical_gae_targets(
+                values, successor, rewards, terminated, truncated, b.gamma, b.lam
+            )
+        error = (b.critic(states) - targets).square()
+        critic_loss = (error * masks).sum() / masks.sum().clamp(min=1)
+        b.critic_optimizer.zero_grad(set_to_none=True)
+        critic_loss.backward()
+        critic_grad = nn.utils.clip_grad_norm_(b.critic.parameters(), b.grad_clip)
+        b.critic_optimizer.step()
+        if state.device.type == "cuda":
+            torch.cuda.synchronize(state.device)
+        critic_seconds = time.monotonic() - critic_start
+        return {
+            "actor_loss": float(actor_loss.detach()),
+            "critic_loss": float(critic_loss.detach()),
+            "actor_grad_norm": float(grad.detach()),
+            "critic_grad_norm": float(critic_grad.detach()),
+            "physical_gradient_transitions": count * b.horizon,
+            "physical_gradient_falls": int((terminated & masks.bool()).sum()),
+            "wm_physical_velocity_rmse": float(disagreement / masks.sum().clamp(min=1)),
+            "physical_horizon_return_mean": float(horizon_return),
+            "critic_bootstrap_mean": float(bootstrap.detach().mean()),
+            "physical_update_direction": 1,
+            "physical_update_accepted": True,
+            "dmo_physical_forward_seconds": physical_forward_seconds,
+            "dmo_actor_backward_seconds": actor_backward_seconds,
+            "dmo_critic_seconds": critic_seconds,
+        }
 
     def _restore(self, env, state, obs):
         import mujoco
@@ -328,7 +449,9 @@ class DmoTrainer:
             falls.append(fallen)
         return {"return": float(np.mean(scores)), "distance_m": float(np.mean(distances)), "falls": int(sum(falls))}
 
-    def update(self, initial_state, initial_obs, limits, probe=False):
+    def update(self, initial_state, initial_obs, limits, probe=False, warmstart=None, steps=None):
+        if self.vector is not None:
+            return self._update_vector(initial_state, initial_obs, limits, warmstart, steps)
         import copy
         import numpy as np
 
