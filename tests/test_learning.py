@@ -284,11 +284,64 @@ def test_v2_contact_history_restarts_at_each_step_cycle():
     )
     predicted = model(state, torch.zeros(1, 20))
     layout = StateLayout()
-    torch.testing.assert_close(
-        predicted[..., layout.had_contact], predicted[..., layout.contact]
-    )
+    expected_loaded = ((predicted[..., layout.contact] >= 0.5)
+                       & (predicted[..., layout.tip_force] >= 0.15)).float()
+    torch.testing.assert_close(predicted[..., layout.had_contact], expected_loaded)
     _, _, _, _, _, info = env.step(np.zeros(20))
-    np.testing.assert_array_equal(env.had_contact, info["contacts"])
+    np.testing.assert_array_equal(env.had_contact, info["tip_forces_n"] >= 0.15)
+
+
+def test_paper_lift_force_gate_and_acceleration_scale():
+    env = WujiEnv(EnvConfig(reward="v2"))
+    layout = StateLayout()
+    state = torch.tensor(env.state())[None]
+    following = state.clone()
+    following[..., layout.contact] = 1
+    following[..., layout.tip_force] = 1
+    following[..., layout.tip_force.start + 2] = 0.149
+    following[..., layout.had_contact] = 0
+    following[..., layout.had_contact.start + 2] = 1
+    following[..., layout.lift_ema] = 0
+    following[..., layout.lift_ema.start + 4] = 0.02
+    following[..., layout.qvel.start + 6] += 2.0
+    _, terms = reward(
+        state, following, torch.zeros(1, 20), layout,
+        torch.tensor(env.nominal_tips, dtype=torch.float32), version="v2",
+    )
+    assert abs(float(terms["lift"]) - 6.25 * 0.015) < 1e-6
+    assert abs(float(terms["joint_acceleration"]) + 0.0025) < 1e-6
+    following[..., layout.tip_force.start + 2] = 0.15
+    _, terms_loaded = reward(
+        state, following, torch.zeros(1, 20), layout,
+        torch.tensor(env.nominal_tips, dtype=torch.float32), version="v2",
+    )
+    assert float(terms_loaded["lift"]) == 0.0
+
+
+def test_gradient_swap_preserves_delayed_controller_dependence():
+    env = WujiEnv(EnvConfig(reward="v2"))
+    layout = StateLayout()
+    model = Dynamics(
+        layout, DifferentiableFingertips(env.model, env.tip_sites), (32, 32),
+        reward_version="v2", control_offset=env.control_offset,
+    ).eval().requires_grad_(False)
+    limits = torch.tensor(env.limits, dtype=torch.float32)
+    state = torch.tensor(env.state())[None]
+    first_action = torch.zeros(1, 20, requires_grad=True)
+    _, physical_first, _, _, _, _ = env.step(first_action.detach().numpy()[0])
+    prediction_first = model(state, first_action, limits)
+    swapped_first = torch.tensor(physical_first)[None] + prediction_first - prediction_first.detach()
+    _, physical_second, _, _, _, _ = env.step(np.zeros(20))
+    prediction_second = model(swapped_first, torch.zeros_like(first_action), limits)
+    swapped_second = torch.tensor(physical_second)[None] + prediction_second - prediction_second.detach()
+    one_step = torch.autograd.grad(
+        swapped_first[0, layout.filtered.start], first_action, retain_graph=True
+    )[0][0, 0]
+    two_step = torch.autograd.grad(swapped_second[0, layout.filtered.start], first_action)[0][0, 0]
+    alpha = 1 - math.exp(-2 * math.pi * env.cfg.filter_hz * env.cfg.control_dt)
+    assert abs(float(one_step)) < 1e-8
+    assert abs(float(two_step) - alpha * env.cfg.action_scale) < 1e-6
+    torch.testing.assert_close(swapped_second.detach()[0], torch.tensor(physical_second))
 
 
 def test_v2_airborne_direction_penalty_does_not_need_prior_contact():

@@ -84,8 +84,12 @@ class ReplayBuffer:
                 (ages[: T - L + 1] + L <= n)
                 & (c[:, L - 1 : T] == c[:, : T - L + 1])
             )
-            before = self._storage["state"][:, slots, layout.contact] > 0.5
-            after = self._storage["next_state"][:, slots, layout.contact] > 0.5
+            before = (self._storage["state"][:, slots, layout.contact] > 0.5) & (
+                self._storage["state"][:, slots, layout.tip_force] >= 0.15
+            )
+            after = (self._storage["next_state"][:, slots, layout.contact] > 0.5) & (
+                self._storage["next_state"][:, slots, layout.tip_force] >= 0.15
+            )
             liftoff_step = (before & ~after).any(-1)
             touchdown_step = (~before & after).any(-1)
             target = self._storage["next_state"][:, slots]

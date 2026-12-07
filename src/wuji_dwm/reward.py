@@ -20,6 +20,7 @@ def reward(
     control_offset=None,
     lift_weight=6.25,
     progress_weight=0.0,
+    yaw_weight=0.0,
     effort_gain=None,
     effort_limit=None,
 ):
@@ -41,12 +42,13 @@ def reward(
     tip = qrot(offset_tip, tip_body)
     prev_tip = qrot(offset_tip, prev_tip_body)
     contact = next_state[..., L.contact]
+    tip_force = next_state[..., L.tip_force]
     tracking = torch.exp(-((velocity_v[..., :2] - command[..., :2]) ** 2).sum(-1) / 0.1**2)
     speed = torch.linalg.vector_norm(command[..., :2], dim=-1)
     progress = progress_weight * torch.tanh(
         (velocity_v[..., :2] * command[..., :2]).sum(-1) / (speed.clamp(min=1e-8) * 0.1)
     ) * (speed >= 0.02)
-    yaw = 0.5 * torch.exp(-((angular_v[..., 2] - command[..., 2]) ** 2) / 0.225**2)
+    yaw = yaw_weight * torch.exp(-((angular_v[..., 2] - command[..., 2]) ** 2) / 0.225**2)
     tilt = -gravity_v[..., :2].square().sum(-1)
     footprint = -30 * ((tip - nominal_tip) ** 2 * tip.new_tensor([0.25, 1.0, 1.0])).sum((-1, -2))
     clearance = -10 * torch.relu(0.06 - next_state[..., L.qpos][..., 2]).square()
@@ -70,6 +72,10 @@ def reward(
                 torch.minimum(actuator_force, effort_limit[:, 1]), effort_limit[:, 0]
             )
     effort = -2.5e-5 * actuator_force.square().sum(-1)
+    acceleration = (
+        next_state[..., L.qvel][..., 6:] - state[..., L.qvel][..., 6:]
+    ) / 0.02
+    joint_acceleration = -2.5e-7 * acceleration.square().sum(-1)
     palm = -next_state[..., L.palm_contact].squeeze(-1)
     other = -next_state[..., L.other_contact].squeeze(-1)
     terms = dict(
@@ -83,6 +89,7 @@ def reward(
         action_penalty=action_penalty,
         joint_limit=joint_limit,
         effort=effort,
+        joint_acceleration=joint_acceleration,
         palm=palm,
         other=other,
     )
@@ -100,8 +107,11 @@ def reward(
         ema = next_state[..., L.lift_ema].reshape(*next_state.shape[:-1], 5, 2)
         amp = torch.linalg.vector_norm(ema, dim=-1)
         u = ((amp - 0.005) / 0.010).clamp(0, 1)
-        swing_gate = (1 - contact) * (speed[..., None] >= 0.02)
-        terms["lift"] = lift_weight * (
+        soft_loaded = contact * torch.sigmoid((tip_force - 0.15) / 0.03)
+        hard_loaded = ((contact >= 0.5) & (tip_force >= 0.15)).to(contact.dtype)
+        effective_contact = hard_loaded.detach() - soft_loaded.detach() + soft_loaded
+        swing_gate = (1 - effective_contact) * (speed[..., None] >= 0.02)
+        terms["lift"] = lift_weight * 0.015 * (
             swing_gate * next_state[..., L.had_contact] * u.square() * (3 - 2 * u)
         ).sum(-1)
         tip_v = (tip - prev_tip) / 0.02

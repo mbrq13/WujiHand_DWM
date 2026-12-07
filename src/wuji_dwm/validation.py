@@ -10,7 +10,7 @@ import mujoco
 import numpy as np
 import torch
 
-from .env import STANCE, EnvConfig, WujiEnv
+from .env import MODEL, STANCE, EnvConfig, WujiEnv
 from .kinematics import DifferentiableFingertips
 from .models import DYNAMICS_VERSION, Dynamics, StateLayout, qintegrate, qrot
 
@@ -121,6 +121,8 @@ def build_validation(
         "diverse": diverse,
         "env_sha256": _env_hash(cfg),
         "stance_sha256": hashlib.sha256(STANCE.read_bytes()).hexdigest(),
+        "mjcf_sha256": hashlib.sha256(MODEL.read_bytes()).hexdigest(),
+        "dynamics_version": DYNAMICS_VERSION,
         "nominal_stance_candidate": json.loads(STANCE.read_text()).get("search_candidate_index"),
         "accepted_attempts": accepted_attempts,
     }
@@ -189,6 +191,10 @@ def validate_model(run_dir, dataset, horizons=(1, 4, 8, 16, 32), max_windows=128
             and stance_hash != hashlib.sha256(STANCE.read_bytes()).hexdigest()
         ):
             raise ValueError("validation data uses a different nominal stance")
+        if metadata.get("mjcf_sha256") != hashlib.sha256(MODEL.read_bytes()).hexdigest():
+            raise ValueError("validation data uses a different MJCF")
+        if metadata.get("dynamics_version") != DYNAMICS_VERSION:
+            raise ValueError("validation data uses a different dynamics version")
         state = torch.from_numpy(data["state"].copy())
         next_state = torch.from_numpy(data["next_state"].copy())
         action = torch.from_numpy(data["action"].copy())

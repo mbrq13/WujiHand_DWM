@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from wuji_dwm.env import STANCE, EnvConfig, WujiEnv
+from wuji_dwm.env import MODEL, STANCE, EnvConfig, WujiEnv
 from wuji_dwm.kinematics import DifferentiableFingertips
 from wuji_dwm.learners import WM_LOSS_SCALES, WorldModelTrainer
 from wuji_dwm.models import DYNAMICS_VERSION, Dynamics, StateLayout
@@ -30,8 +30,8 @@ def load_experience(path, layout):
 
 
 def pools(state, target, done, layout):
-    before = state[:, layout.contact] > 0.5
-    after = target[:, layout.contact] > 0.5
+    before = (state[:, layout.contact] > 0.5) & (state[:, layout.tip_force] >= 0.15)
+    after = (target[:, layout.contact] > 0.5) & (target[:, layout.tip_force] >= 0.15)
     liftoff = (before & ~after).any(-1)
     touchdown = (~before & after).any(-1)
     forbidden = (target[:, layout.palm_contact.start : layout.other_contact.stop] > 0.5).any(-1)
@@ -128,6 +128,12 @@ def run(template_run, train_data, validation_data, output, steps=300, batch_size
         raise ValueError("training and validation environments differ")
     if train_meta.get("stance_sha256") != val_meta.get("stance_sha256"):
         raise ValueError("training and validation stances differ")
+    if train_meta.get("mjcf_sha256") != val_meta.get("mjcf_sha256"):
+        raise ValueError("training and validation MJCFs differ")
+    if train_meta.get("mjcf_sha256") != hashlib.sha256(MODEL.read_bytes()).hexdigest():
+        raise ValueError("experience data uses a different MJCF")
+    if train_meta.get("dynamics_version") != DYNAMICS_VERSION:
+        raise ValueError("experience data uses a different dynamics version")
     stance_hash = train_meta.get("stance_sha256")
     if stance_hash is not None and stance_hash != hashlib.sha256(STANCE.read_bytes()).hexdigest():
         raise ValueError("experience data uses a different nominal stance")
@@ -172,7 +178,9 @@ def run(template_run, train_data, validation_data, output, steps=300, batch_size
     (output / "config.json").write_text(json.dumps({"config": cfg, "seed": seed}, indent=2))
     torch.save(
         {"config": cfg, "seed": seed, "dynamics": model.state_dict(),
-         "dynamics_version": DYNAMICS_VERSION},
+         "dynamics_version": DYNAMICS_VERSION,
+         "stance_sha256": hashlib.sha256(STANCE.read_bytes()).hexdigest(),
+         "mjcf_sha256": hashlib.sha256(MODEL.read_bytes()).hexdigest()},
         output / "checkpoint.pt",
     )
     result = {

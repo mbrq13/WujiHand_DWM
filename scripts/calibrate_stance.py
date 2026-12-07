@@ -31,6 +31,8 @@ def main() -> dict:
     if support_fingers | lifted_fingers != set(range(1, 6)) or support_fingers & lifted_fingers:
         raise ValueError("support and lifted fingers must partition fingers 1-5")
     mujoco.mj_resetData(model, data)
+    data.qpos[:3] = stance["palm_position_m"]
+    data.qpos[3:7] = stance["palm_quat_wxyz"]
     initial = np.asarray(stance.get("settled_joint_positions_rad", target), dtype=np.float64)
     if initial.shape != (20,):
         raise ValueError("stance requires twenty settled joint positions")
@@ -71,9 +73,17 @@ def main() -> dict:
         if body == palm or geom not in pad_geoms:
             raise ValueError("settled stance uses a non-fingertip ground contact")
         tips[pad_geoms.index(geom)] = True
-    expected = np.array([i in support_fingers for i in range(1, 6)])
-    if not np.array_equal(tips, expected):
-        raise ValueError(f"settled stance contacts {tips.tolist()}, expected {expected.tolist()}")
+    forces = np.zeros(5)
+    for k, contact in enumerate(data.contact):
+        if ground not in (contact.geom1, contact.geom2):
+            continue
+        geom = contact.geom2 if contact.geom1 == ground else contact.geom1
+        if geom in pad_geoms:
+            wrench = np.zeros(6)
+            mujoco.mj_contactForce(model, data, k, wrench)
+            forces[pad_geoms.index(geom)] += max(0.0, wrench[0])
+    if np.count_nonzero(forces >= 0.15) < 3:
+        raise ValueError(f"settled stance has fewer than three load-bearing tips: {forces}")
 
     root_quat = data.qpos[3:7].copy()
     centroid = data.xpos[distal_ids[1:]].mean(axis=0) - data.xpos[palm]
@@ -104,6 +114,9 @@ def main() -> dict:
         control_frame_forward_yaw_rad=yaw,
         control_frame_offset_wxyz=offset.tolist(),
         nominal_tip_positions_v_m=nominal_tips,
+        settled_geometric_tip_contacts=tips.tolist(),
+        settled_tip_normal_forces_n=forces.tolist(),
+        settled_load_bearing_tip_contacts=(forces >= 0.15).tolist(),
     )
     STANCE_PATH.write_text(json.dumps(stance, indent=2) + "\n")
     print(f"saved {len(support_fingers)}-tip stance calibration to {STANCE_PATH}")

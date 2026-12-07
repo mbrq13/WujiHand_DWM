@@ -14,9 +14,9 @@ from .models import Actor
 from .runner import evaluate, train
 
 
-def load_actor(run_dir):
+def load_actor(run_dir, checkpoint="checkpoint.pt"):
     run_dir = Path(run_dir)
-    ck = torch.load(run_dir / "checkpoint.pt", map_location="cpu", weights_only=False)
+    ck = torch.load(run_dir / checkpoint, map_location="cpu", weights_only=False)
     cfg = ck["config"]
     env = WujiEnv(EnvConfig(**cfg["env"]))
     actor = Actor(env.obs_dim, tuple(cfg.get("actor_hidden", [512, 256, 128])))
@@ -70,25 +70,26 @@ def play(actor, cfg):
             time.sleep(max(0, env.cfg.control_dt - (time.monotonic() - started)))
 
 
-def render_video(actor, cfg, output, frames=150, seed=1000):
+def render_video(actor, cfg, output, frames=1000, stride=2, seed=1000):
     import mujoco
 
     env = WujiEnv(EnvConfig(**cfg["env"]), seed=seed)
     obs, _ = env.reset()
     renderer = mujoco.Renderer(env.model, height=480, width=640)
     images = []
-    for _ in range(frames):
+    for frame in range(frames):
         with torch.no_grad():
             action = actor(torch.as_tensor(obs)[None]).squeeze(0).numpy()
         obs, _, _, done, trunc, _ = env.step(action)
-        renderer.update_scene(env.data)
-        images.append(renderer.render().copy())
+        if frame % stride == 0:
+            renderer.update_scene(env.data)
+            images.append(renderer.render().copy())
         if done or trunc:
-            obs, _ = env.reset()
+            break
     import imageio.v2 as imageio
 
     Path(output).parent.mkdir(parents=True, exist_ok=True)
-    imageio.mimsave(output, images, fps=round(1 / env.cfg.control_dt))
+    imageio.mimsave(output, images, fps=round(1 / (env.cfg.control_dt * stride)))
     renderer.close()
 
 
@@ -108,10 +109,13 @@ def main():
     e.add_argument("run_dir")
     e.add_argument("--seeds", nargs="+", type=int, default=[1000, 1001])
     e.add_argument("--varied", action="store_true", help="vary valid start joints, velocities and forward command")
+    e.add_argument("--best", action="store_true")
     v = sub.add_parser("video")
     v.add_argument("run_dir")
     v.add_argument("--output", required=True)
-    v.add_argument("--frames", type=int, default=150)
+    v.add_argument("--frames", type=int, default=1000)
+    v.add_argument("--stride", type=int, default=2)
+    v.add_argument("--best", action="store_true")
     x = sub.add_parser("export")
     x.add_argument("run_dir")
     x.add_argument("--output", required=True)
@@ -174,11 +178,13 @@ def main():
             json.dumps(dict(steps=a.steps, steps_per_second=a.steps / (time.perf_counter() - t0)))
         )
     elif a.command in {"evaluate", "video", "export", "play"}:
-        actor, cfg = load_actor(a.run_dir)
+        actor, cfg = load_actor(
+            a.run_dir, "best_checkpoint.pt" if getattr(a, "best", False) else "checkpoint.pt"
+        )
         if a.command == "evaluate":
             print(json.dumps(evaluate(actor, cfg, a.seeds, varied=a.varied), indent=2))
         elif a.command == "video":
-            render_video(actor, cfg, a.output, a.frames)
+            render_video(actor, cfg, a.output, a.frames, a.stride)
         elif a.command == "play":
             play(actor, cfg)
         else:

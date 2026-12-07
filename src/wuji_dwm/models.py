@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 
-DYNAMICS_VERSION = 3  # physical-only features and effective delayed control
+DYNAMICS_VERSION = 4  # measured contact force and normalized velocity residuals
 
 
 def mlp(inp: int, hidden: tuple[int, ...], out: int) -> nn.Sequential:
@@ -98,6 +98,7 @@ class StateLayout:
             ("had_contact", 5),
             ("tip", 15),
             ("contact", 5),
+            ("tip_force", 5),
             ("palm_contact", 1),
             ("other_contact", 1),
             ("physical_params", 2),
@@ -151,6 +152,8 @@ class Actor(nn.Module):
         super().__init__()
         self.norm = RunningNorm(obs_dim)
         self.net = mlp(obs_dim, tuple(hidden), 20)
+        nn.init.normal_(self.net[-1].weight, std=1e-3)
+        nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, obs):
         return self.net(self.norm(obs)).clamp(-1, 1)
@@ -198,14 +201,24 @@ class Dynamics(nn.Module):
             persistent=False,
         )
         rep_dim = 10 + 2 * layout.joints
-        physical_context_dim = 15 + 7 + 2  # tip pose, contacts, friction and gain
+        physical_context_dim = 15 + 12 + 2  # tip pose, contacts, forces, friction and gain
         self.state_norm = RunningNorm(
             rep_dim + physical_context_dim + (5 if geometry_features else 0)
         )
         self.action_norm = RunningNorm(layout.joints)
         self.net = mlp(
             rep_dim + physical_context_dim + (5 if geometry_features else 0) + layout.joints,
-            tuple(hidden), 6 + layout.joints + 7,
+            tuple(hidden), 6 + layout.joints + 12,
+        )
+        # Zero residual dynamics is a useful initial prediction near a settled pose.
+        # Scale the network's dimensionless outputs to physical velocity units.
+        final = self.net[-1]
+        nn.init.normal_(final.weight, std=1e-3)
+        nn.init.zeros_(final.bias)
+        self.register_buffer(
+            "velocity_scale",
+            torch.tensor([0.05] * 3 + [0.5] * 3 + [0.5] * layout.joints),
+            persistent=False,
         )
 
     def features(self, state):
@@ -257,9 +270,11 @@ class Dynamics(nn.Module):
             [self.state_norm(self.features(state)), self.action_norm(effective_error)], -1
         )
         pred = self.net(x)
-        dv, dw = pred[..., :3], pred[..., 3:6]
-        dj = pred[..., 6 : 6 + L.joints]
-        contact = torch.sigmoid(pred[..., -7:-2])
+        delta_velocity = pred[..., : 6 + L.joints] * self.velocity_scale
+        dv, dw = delta_velocity[..., :3], delta_velocity[..., 3:6]
+        dj = delta_velocity[..., 6:]
+        contact = torch.sigmoid(pred[..., -12:-7])
+        tip_force = nn.functional.softplus(pred[..., -7:-2])
         palm_contact = torch.sigmoid(pred[..., -2:-1])
         other_contact = torch.sigmoid(pred[..., -1:])
         c = self.substep_coeff
@@ -285,7 +300,10 @@ class Dynamics(nn.Module):
             tip_vz = qrot(control_quat, tip_delta)[..., 2]
             wave = torch.stack([torch.cos(phase) * tip_vz, -torch.sin(phase) * tip_vz], -1)
             ema = (1 - self.dt / (self.dt + 0.3)) * ema + self.dt / (self.dt + 0.3) * wave
-            had = torch.maximum(torch.where(wrapped, 0, had), contact)
+            soft_loaded = contact * torch.sigmoid((tip_force - 0.15) / 0.03)
+            hard_loaded = ((contact >= 0.5) & (tip_force >= 0.15)).to(contact.dtype)
+            effective_contact = hard_loaded.detach() - soft_loaded.detach() + soft_loaded
+            had = torch.maximum(torch.where(wrapped, 0, had), effective_contact)
         return torch.cat(
             [
                 next_pos,
@@ -302,6 +320,7 @@ class Dynamics(nn.Module):
                 had,
                 tip,
                 contact,
+                tip_force,
                 palm_contact,
                 other_contact,
                 state[..., L.physical_params],

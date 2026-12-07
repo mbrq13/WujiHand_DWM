@@ -155,7 +155,7 @@ class MjlabVectorEnv:
             self._control_quat()[:, None].expand(-1, 5, -1), tip_pos - palm_pos[:, None]
         )
 
-    def _contacts(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _contact_details(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         contacts = self.sim.data.contact
         pair = contacts.geom
         world = contacts.worldid.long()
@@ -165,9 +165,17 @@ class MjlabVectorEnv:
         body = self.geom_body[other_geom.clamp(0, self.model.ngeom - 1).long()]
         valid = active & ground
         tip = torch.zeros((self.n, 5), dtype=torch.float32, device=self.device)
+        tip_force = torch.zeros_like(tip)
+        address = contacts.efc_address.long()
+        safe_world = world.clamp(0, self.n - 1)
+        safe_address = address.clamp(0, self.sim.data.efc.force.shape[1] - 1)
+        rows = self.sim.data.efc.force[safe_world[:, None], safe_address]
+        normal_force = torch.where(address >= 0, rows, 0).sum(-1).clamp(min=0)
+        normal_force = torch.where(valid & (contacts.dim == 3), normal_force, 0)
         for finger in range(5):
             mask = valid & (other_geom == self.tip_geoms[finger])
             tip[:, finger].index_add_(0, world[mask], torch.ones_like(world[mask], dtype=tip.dtype))
+            tip_force[:, finger].index_add_(0, world[mask], normal_force[mask])
         tip.clamp_(0, 1)
         palm = torch.zeros(self.n, dtype=torch.float32, device=self.device)
         palm_mask = valid & (body == self.palm_body)
@@ -181,6 +189,10 @@ class MjlabVectorEnv:
             0, world[other_mask], torch.ones_like(world[other_mask], dtype=other.dtype)
         )
         other.clamp_(0, 1)
+        return tip, tip_force, palm, other
+
+    def _contacts(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        tip, _, palm, other = self._contact_details()
         return tip, palm, other
 
     def _frame(self) -> torch.Tensor:
@@ -202,7 +214,7 @@ class MjlabVectorEnv:
         )
 
     def _state(self) -> torch.Tensor:
-        contact, palm, other = self._contacts()
+        contact, tip_force, palm, other = self._contact_details()
         parameters = torch.stack((self.friction_scale, self.gain_scale), dim=-1)
         return torch.cat(
             (
@@ -218,6 +230,7 @@ class MjlabVectorEnv:
                 self.had_contact,
                 self._tip_local().flatten(1),
                 contact,
+                tip_force,
                 palm[:, None],
                 other[:, None],
                 parameters,
@@ -235,8 +248,6 @@ class MjlabVectorEnv:
     def reset(self) -> tuple[np.ndarray, np.ndarray]:
         self.sim.reset()
         self.sim.data.qpos[:, self.qidx] = self.reference_q
-        self.sim.forward()
-        self._sync()
         self.target = self.nominal_q.expand(self.n, -1).clone()
         self.filtered = self.target.clone()
         self.delay = self.nominal_q.expand(self.n, self.cfg.delay_steps + 1, -1).clone()
@@ -250,7 +261,36 @@ class MjlabVectorEnv:
         self.friction_scale = torch.ones(self.n, dtype=torch.float32, device=self.device)
         self.gain_scale = torch.ones(self.n, dtype=torch.float32, device=self.device)
         self._sample_physical_parameters(torch.arange(self.n, device=self.device))
+        self.sim.forward()
+        self._sync()
         self.history = self._frame()[:, None].repeat(1, self.cfg.history, 1)
+        return self._outputs()
+
+    def snapshot(self):
+        names = ("qpos", "qvel", "qacc_warmstart", "time", "ctrl")
+        physical = {name: getattr(self.sim.data, name).detach().cpu().numpy().copy() for name in names}
+        memory = {
+            name: getattr(self, name).detach().cpu().numpy().copy()
+            for name in ("target", "filtered", "delay", "previous_action", "command", "phase", "lift_ema", "had_contact", "steps", "friction_scale", "gain_scale", "history")
+        }
+        return {"physical": physical, "memory": memory, "rng": self.rng.bit_generator.state}
+
+    def restore(self, snapshot):
+        self.sim.reset()
+        for name, values in snapshot["physical"].items():
+            getattr(self.sim.data, name)[:] = torch.as_tensor(values, device=self.device)
+        for name, values in snapshot["memory"].items():
+            setattr(self, name, torch.as_tensor(values, device=self.device))
+        self.rng.bit_generator.state = snapshot["rng"]
+        if self.cfg.domain_randomization:
+            ids = torch.arange(self.n, device=self.device)
+            self.sim.model.geom_friction[ids[:, None], self.tip_geoms[None, :], :] = (
+                self.default_geom_friction[self.tip_geoms][None] * self.friction_scale[:, None, None]
+            )
+            self.sim.model.actuator_gainprm[ids, :, 0] = self.default_gainprm[:, 0][None] * self.gain_scale[:, None]
+            self.sim.model.actuator_biasprm[ids, :, 1] = self.default_biasprm[:, 1][None] * self.gain_scale[:, None]
+        self.sim.forward()
+        self._sync()
         return self._outputs()
 
     def reset_done(self, done: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -258,8 +298,6 @@ class MjlabVectorEnv:
         if ids.numel():
             self.sim.reset(ids)
             self.sim.data.qpos[ids[:, None], self.qidx[None, :]] = self.reference_q
-            self.sim.forward()
-            self._sync()
             self.target[ids] = self.nominal_q
             self.filtered[ids] = self.nominal_q
             self.delay[ids] = self.nominal_q
@@ -271,11 +309,13 @@ class MjlabVectorEnv:
             self.had_contact[ids] = 0
             self.steps[ids] = 0
             self._sample_physical_parameters(ids)
+            self.sim.forward()
+            self._sync()
             self.history[ids] = self._frame()[ids, None].repeat(1, self.cfg.history, 1)
         return self._outputs()
 
     def _reward(
-        self, action: torch.Tensor, old_tip: torch.Tensor
+        self, action: torch.Tensor, old_tip: torch.Tensor, old_joint_velocity: torch.Tensor
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
         qpos = self.sim.data.qpos
         qvel = self.sim.data.qvel
@@ -286,7 +326,7 @@ class MjlabVectorEnv:
             quat, torch.tensor([0.0, 0.0, -1.0], device=self.device).expand(self.n, -1)
         )
         tips = self._tip_v()
-        contact, palm, other = self._contacts()
+        contact, tip_force, palm, other = self._contact_details()
         tracking = torch.exp(
             -torch.sum((local_v[:, :2] - self.command[:, :2]) ** 2, dim=-1) / 0.1**2
         )
@@ -295,7 +335,7 @@ class MjlabVectorEnv:
             torch.sum(local_v[:, :2] * self.command[:, :2], dim=-1)
             / (speed.clamp(min=1e-8) * 0.1)
         ) * (speed >= 0.02)
-        yaw = 0.5 * torch.exp(-((local_w[:, 2] - self.command[:, 2]) ** 2) / 0.225**2)
+        yaw = self.cfg.yaw_weight * torch.exp(-((local_w[:, 2] - self.command[:, 2]) ** 2) / 0.225**2)
         footprint = -30 * torch.sum(
             (tips - self.nominal_tips) ** 2 * torch.tensor([0.25, 1.0, 1.0], device=self.device),
             dim=(1, 2),
@@ -314,6 +354,9 @@ class MjlabVectorEnv:
             "action_penalty": -0.001 * torch.sum(action**2, dim=-1),
             "joint_limit": -0.1 * torch.sum(torch.clamp(0.05 - margin, min=0) ** 2, dim=-1),
             "effort": -2.5e-5 * torch.sum(self.sim.data.qfrc_actuator**2, dim=-1),
+            "joint_acceleration": -2.5e-7 * torch.sum(
+                ((qvel[:, 6:] - old_joint_velocity) / self.cfg.control_dt) ** 2, dim=-1
+            ),
             "palm": -palm,
             "other": -other,
         }
@@ -340,14 +383,15 @@ class MjlabVectorEnv:
                 dim=-1,
             )
             self.lift_ema = (1 - alpha) * self.lift_ema + alpha * wave
+            loaded = (tip_force >= 0.15).float()
             self.had_contact = torch.maximum(
-                torch.where(wrapped[:, None], 0, self.had_contact), contact
+                torch.where(wrapped[:, None], 0, self.had_contact), loaded
             )
             amp = torch.linalg.vector_norm(self.lift_ema, dim=-1)
             smoothstep = torch.clamp((amp - 0.005) / 0.010, 0, 1)
             smoothstep = smoothstep**2 * (3 - 2 * smoothstep)
-            swing_gate = (1 - contact) * (speed >= 0.02)[:, None]
-            components["lift"] = self.cfg.lift_weight * torch.sum(
+            swing_gate = (tip_force < 0.15).float() * (speed >= 0.02)[:, None]
+            components["lift"] = self.cfg.lift_weight * 0.015 * torch.sum(
                 swing_gate * self.had_contact * smoothstep, dim=-1
             )
             direction = torch.sum(
@@ -367,6 +411,7 @@ class MjlabVectorEnv:
             raise ValueError(f"expected actions {(self.n, 20)}, got {tuple(action.shape)}")
         action = torch.clamp(action, -self.cfg.action_limit, self.cfg.action_limit)
         old_tip = self._tip_v().clone()
+        old_joint_velocity = self.sim.data.qvel[:, 6:].clone()
         self.target = torch.clamp(
             self.target + self.cfg.action_scale * torch.tanh(action),
             self.limits[:, 0],
@@ -381,7 +426,7 @@ class MjlabVectorEnv:
             self.sim.step()
         self.sim.forward()
         self._sync()
-        reward, components, contact, palm = self._reward(action, old_tip)
+        reward, components, contact, palm = self._reward(action, old_tip, old_joint_velocity)
         self.previous_action = action
         self.steps += 1
         self.history = torch.cat((self.history[:, 1:], self._frame()[:, None]), dim=1)
@@ -405,6 +450,7 @@ class MjlabVectorEnv:
         terminated_np = terminated.detach().cpu().numpy().copy()
         truncated_np = truncated.detach().cpu().numpy().copy()
         contact_np = contact.detach().cpu().numpy()
+        tip_force_np = self._contact_details()[1].detach().cpu().numpy()
         palm_np = palm.detach().cpu().numpy()
         velocity_np = self.sim.data.qvel[:, :3].detach().cpu().numpy()
         control_velocity_np = _inverse_rotate(
@@ -416,6 +462,7 @@ class MjlabVectorEnv:
             {
                 "components": {k: float(v[i]) for k, v in component_np.items()},
                 "contacts": contact_np[i].copy(),
+                "tip_forces_n": tip_force_np[i].copy(),
                 "palm_contact": bool(palm_np[i]),
                 "velocity": velocity_np[i].copy(),
                 "control_velocity": control_velocity_np[i].copy(),

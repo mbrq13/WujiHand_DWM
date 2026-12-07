@@ -30,6 +30,7 @@ class EnvConfig:
     command: tuple[float, float, float] = (0.05, 0.0, 0.0)
     lift_weight: float = 6.25
     progress_weight: float = 0.0
+    yaw_weight: float = 0.0
     history: int = 8
     domain_randomization: bool = False
     friction_range: tuple[float, float] = (0.3, 1.3)
@@ -137,12 +138,14 @@ class WujiEnv:
             + 5
             + 15
             + 5
+            + 5
             + 2
             + 2
         )
 
-    def _contact(self):
+    def _contact_details(self):
         tip = np.zeros(5, dtype=np.float64)
+        tip_force = np.zeros(5, dtype=np.float64)
         palm = False
         other = False
         for k in range(self.data.ncon):
@@ -154,9 +157,17 @@ class WujiEnv:
             if body == self.palm_body:
                 palm = True
             elif geom in self.tip_geoms:
-                tip[np.flatnonzero(self.tip_geoms == geom)[0]] = 1.0
+                finger = np.flatnonzero(self.tip_geoms == geom)[0]
+                tip[finger] = 1.0
+                wrench = np.zeros(6)
+                mujoco.mj_contactForce(self.model, self.data, k, wrench)
+                tip_force[finger] += max(0.0, wrench[0])
             else:
                 other = True
+        return tip, tip_force, palm, other
+
+    def _contact(self):
+        tip, _, palm, other = self._contact_details()
         return tip, palm, other
 
     def _sample_command(self):
@@ -192,6 +203,38 @@ class WujiEnv:
         mujoco.mj_forward(self.model, self.data)
         frame = self._frame()
         self.history = np.tile(frame, (self.cfg.history, 1))
+        return self.observation(), self.state()
+
+    def snapshot(self):
+        return {
+            "qpos": self.data.qpos.copy(), "qvel": self.data.qvel.copy(),
+            "qacc_warmstart": self.data.qacc_warmstart.copy(),
+            "time": float(self.data.time), "ctrl": self.data.ctrl.copy(),
+            "target": self.target.copy(), "filtered": self.filtered.copy(),
+            "delay": self.delay.copy(), "previous_action": self.previous_action.copy(),
+            "command": self.command.copy(), "phase": self.phase,
+            "lift_ema": self.lift_ema.copy(), "had_contact": self.had_contact.copy(),
+            "history": self.history.copy(), "steps": self.steps,
+            "friction_scale": self.friction_scale, "gain_scale": self.gain_scale,
+            "rng": self.rng.bit_generator.state,
+        }
+
+    def restore(self, snapshot):
+        self.model.geom_friction[self.tip_geoms] = self.base_tip_friction * snapshot["friction_scale"]
+        self.model.actuator_gainprm[:, 0] = self.base_gain * snapshot["gain_scale"]
+        self.model.actuator_biasprm[:, 1] = self.base_bias * snapshot["gain_scale"]
+        mujoco.mj_resetData(self.model, self.data)
+        for name in ("qpos", "qvel", "qacc_warmstart", "ctrl"):
+            getattr(self.data, name)[:] = snapshot[name]
+        self.data.time = snapshot["time"]
+        for name in ("target", "filtered", "delay", "previous_action", "command", "lift_ema", "had_contact", "history"):
+            setattr(self, name, snapshot[name].copy())
+        self.phase = snapshot["phase"]
+        self.steps = snapshot["steps"]
+        self.friction_scale = snapshot["friction_scale"]
+        self.gain_scale = snapshot["gain_scale"]
+        self.rng.bit_generator.state = snapshot["rng"]
+        mujoco.mj_forward(self.model, self.data)
         return self.observation(), self.state()
 
     def _tip_local(self):
@@ -235,7 +278,7 @@ class WujiEnv:
         return self.history.reshape(-1).astype(np.float32).copy()
 
     def state(self):
-        contact, palm, other = self._contact()
+        contact, tip_force, palm, other = self._contact_details()
         return np.concatenate(
             [
                 self.data.qpos,
@@ -250,18 +293,21 @@ class WujiEnv:
                 self.had_contact,
                 self._tip_local().reshape(-1),
                 contact,
+                tip_force,
                 [float(palm), float(other)],
                 [self.friction_scale, self.gain_scale],
             ]
         ).astype(np.float32)
 
-    def _reward(self, action, old_tip):
+    def _reward(self, action, old_tip, old_qvel=None):
+        if old_qvel is None:
+            old_qvel = self.data.qvel[self.vidx]
         q = self._control_quat()
         local_v = quat_rotate_inverse(q, self.data.qvel[:3])
         local_w = quat_rotate_inverse(self.control_offset, self.data.qvel[3:6])
         gravity = quat_rotate_inverse(q, np.array([0.0, 0.0, -1.0]))
         tips = self._tip_v()
-        contact, palm, other = self._contact()
+        contact, tip_force, palm, other = self._contact_details()
         tracking = math.exp(-np.sum((local_v[:2] - self.command[:2]) ** 2) / 0.1**2)
         speed = np.linalg.norm(self.command[:2])
         progress = (
@@ -269,7 +315,7 @@ class WujiEnv:
             * math.tanh(float(np.dot(local_v[:2], self.command[:2])) / (max(speed, 1e-8) * 0.1))
             if speed >= 0.02 else 0.0
         )
-        yaw = math.exp(-((local_w[2] - self.command[2]) ** 2) / 0.225**2)
+        yaw = self.cfg.yaw_weight * math.exp(-((local_w[2] - self.command[2]) ** 2) / 0.225**2)
         tilt = -np.sum(gravity[:2] ** 2)
         footprint = -30 * np.sum((tips - self.nominal_tips) ** 2 * [0.25, 1.0, 1.0])
         clearance = -(max(0.0, 0.06 - self.data.qpos[2]) ** 2) * 10
@@ -280,10 +326,13 @@ class WujiEnv:
         margin = np.minimum((qj - self.limits[:, 0]) / width, (self.limits[:, 1] - qj) / width)
         joint_limit = -0.1 * np.sum(np.maximum(0.05 - margin, 0) ** 2)
         effort = -2.5e-5 * np.sum(self.data.qfrc_actuator**2)
+        joint_acceleration = -2.5e-7 * np.sum(
+            ((self.data.qvel[self.vidx] - old_qvel) / self.cfg.control_dt) ** 2
+        )
         components = dict(
             tracking=tracking,
             progress=progress,
-            yaw=0.5 * yaw,
+            yaw=yaw,
             tilt=tilt,
             footprint=footprint,
             clearance=clearance,
@@ -291,6 +340,7 @@ class WujiEnv:
             action_penalty=action_penalty,
             joint_limit=joint_limit,
             effort=effort,
+            joint_acceleration=joint_acceleration,
             palm=-float(palm),
             other=-float(other),
         )
@@ -313,14 +363,15 @@ class WujiEnv:
                 [np.cos(self.phase) * tip_v[:, 2], -np.sin(self.phase) * tip_v[:, 2]], -1
             )
             self.lift_ema = (1 - alpha) * self.lift_ema + alpha * wave
+            loaded = (tip_force >= 0.15).astype(float)
             self.had_contact = np.maximum(
-                np.zeros_like(self.had_contact) if wrapped else self.had_contact, contact
+                np.zeros_like(self.had_contact) if wrapped else self.had_contact, loaded
             )
             amp = np.linalg.norm(self.lift_ema, axis=-1)
             smoothstep = np.clip((amp - 0.005) / 0.010, 0, 1)
             smoothstep = smoothstep**2 * (3 - 2 * smoothstep)
-            swing_gate = (1 - contact) * (speed >= 0.02)
-            components["lift"] = self.cfg.lift_weight * np.sum(
+            swing_gate = (tip_force < 0.15) * (speed >= 0.02)
+            components["lift"] = self.cfg.lift_weight * 0.015 * np.sum(
                 swing_gate * self.had_contact * smoothstep
             )
             direction = np.sum(tip_v[:, :2] * self.command[None, :2], axis=-1) / max(speed, 1e-8)
@@ -336,6 +387,7 @@ class WujiEnv:
         if action.shape != (20,):
             raise ValueError(f"expected 20 actions, got {action.shape}")
         old_tip = self._tip_v()
+        old_joint_velocity = self.data.qvel[self.vidx].copy()
         self.target = np.clip(
             self.target + self.cfg.action_scale * np.tanh(action),
             self.limits[:, 0],
@@ -350,7 +402,7 @@ class WujiEnv:
         # mj_step integrates qpos after its forward pass; refresh derived poses,
         # contacts and actuator forces for the state at this exact control step.
         mujoco.mj_forward(self.model, self.data)
-        reward, terms, contacts, palm = self._reward(action, old_tip)
+        reward, terms, contacts, palm = self._reward(action, old_tip, old_joint_velocity)
         self.previous_action = action.copy()
         self.steps += 1
         frame = self._frame()
@@ -370,6 +422,7 @@ class WujiEnv:
         info = dict(
             components=terms,
             contacts=contacts,
+            tip_forces_n=self._contact_details()[1],
             palm_contact=palm,
             velocity=self.data.qvel[:3].copy(),
             control_velocity=quat_rotate_inverse(q, self.data.qvel[:3]),
@@ -399,6 +452,13 @@ class CpuVectorEnv:
 
     def reset(self):
         pairs = [e.reset() for e in self.envs]
+        return np.stack([x[0] for x in pairs]), np.stack([x[1] for x in pairs])
+
+    def snapshot(self):
+        return [env.snapshot() for env in self.envs]
+
+    def restore(self, snapshots):
+        pairs = [env.restore(snapshot) for env, snapshot in zip(self.envs, snapshots)]
         return np.stack([x[0] for x in pairs]), np.stack([x[1] for x in pairs])
 
     def step(self, actions):

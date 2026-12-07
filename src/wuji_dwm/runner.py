@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import copy
 import os
 import time
 import uuid
@@ -14,14 +16,23 @@ import mujoco
 import torch
 from tensordict import TensorDict
 
-from .env import CpuVectorEnv, EnvConfig, WujiEnv
-from .learners import BpttTrainer, PPOTrainer, WorldModelTrainer
+from .env import MODEL, STANCE, CpuVectorEnv, EnvConfig, WujiEnv
+from .learners import BpttTrainer, DmoTrainer, PPOTrainer, WorldModelTrainer
 from .models import DYNAMICS_VERSION, Actor, Critic, Dynamics, StateLayout
 from .kinematics import DifferentiableFingertips
 from .replay_buffer import FieldSpec, ReplayBuffer
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def artifact_hashes(cfg):
+    return {
+        "stance_sha256": hashlib.sha256(STANCE.read_bytes()).hexdigest(),
+        "mjcf_sha256": hashlib.sha256(MODEL.read_bytes()).hexdigest(),
+        "config_sha256": hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest(),
+        "dynamics_version": DYNAMICS_VERSION,
+    }
 
 
 def load_config(name):
@@ -51,6 +62,25 @@ def make_buffer(num_envs, capacity, obs_dim, state_dim):
         "truncated": FieldSpec(dtype=torch.bool),
     }
     return ReplayBuffer(schema, capacity, num_envs)
+
+
+def sample_actor_starts(replay, layout, count, nominal_height):
+    """Use physically balanced replay states for the actor's short rollouts."""
+    sample = replay.sample(1, count * 8)[:, 0]
+    state = sample["state"]
+    loaded = (state[..., layout.contact] > 0.5) & (state[..., layout.tip_force] >= 0.15)
+    valid = (
+        (loaded.sum(-1) >= 3)
+        & (state[..., layout.palm_contact].squeeze(-1) < 0.5)
+        & (state[..., layout.other_contact].squeeze(-1) < 0.5)
+        & (state[..., layout.qpos.start + 2] > nominal_height - 0.02)
+        & (torch.linalg.vector_norm(state[..., layout.qvel.start + 3 : layout.qvel.start + 6], dim=-1) < 1.5)
+    )
+    chosen = torch.nonzero(valid).flatten()[:count]
+    if len(chosen) < count:
+        fallback = torch.nonzero(~valid).flatten()[: count - len(chosen)]
+        chosen = torch.cat((chosen, fallback))
+    return sample[chosen], float(valid.float().mean())
 
 
 def lift_weight_for_steps(cfg, physical_steps, num_envs):
@@ -102,17 +132,44 @@ def evaluate(actor, cfg, seeds=(1000, 1001), max_steps=None, varied=False):
         palm = 0
         command_velocity_sum = 0.0
         first_position = env.data.qpos[:3].copy()
+        forward_world = np.empty(3)
+        mujoco.mju_rotVecQuat(forward_world, np.array([1.0, 0.0, 0.0]), env._control_quat())
+        forward_world[2] = 0
+        forward_world /= np.linalg.norm(forward_world)
+        force_sum = np.zeros(5)
+        loaded_count = np.zeros(5)
+        geometric_count = np.zeros(5)
+        touchdown_count = np.zeros(5)
+        forbidden_steps = 0
+        previous_loaded = np.zeros(5, dtype=bool)
+        action_abs_sum = np.zeros(20)
+        action_saturated = np.zeros(20)
+        index_joint_margin_sum = np.zeros(4)
+        index_joint_near_limit = np.zeros(4)
         with torch.no_grad():
             for _ in range(max_steps or round(env.cfg.episode_seconds / env.cfg.control_dt)):
                 action = (
                     actor(torch.as_tensor(obs, device=actor_device)[None]).squeeze(0).cpu().numpy()
                 )
                 obs, _, r, done, trunc, info = env.step(action)
+                action_abs_sum += np.abs(action)
+                action_saturated += np.abs(action) >= 0.95
+                index_q = env.data.qpos[env.qidx][4:8]
+                index_margin = np.minimum(index_q - env.limits[4:8, 0], env.limits[4:8, 1] - index_q)
+                index_joint_margin_sum += index_margin
+                index_joint_near_limit += index_margin < 0.01
                 reward_sum += r
                 steps += 1
                 palm += int(info["palm_contact"])
+                forbidden_steps += int(info["components"]["other"] < 0 or info["palm_contact"])
+                force_sum += info["tip_forces_n"]
+                loaded = info["tip_forces_n"] >= 0.15
+                loaded_count += loaded
+                geometric_count += info["contacts"]
+                touchdown_count += loaded & ~previous_loaded
+                previous_loaded = loaded
                 command_velocity_sum += float(info["control_velocity"][0])
-                distance = float(info["position"][0] - first_position[0])
+                distance = float(np.dot(info["position"] - first_position, forward_world))
                 if done or trunc:
                     break
         scores.append(
@@ -122,9 +179,19 @@ def evaluate(actor, cfg, seeds=(1000, 1001), max_steps=None, varied=False):
                 steps=steps,
                 forward_distance=distance,
                 command_forward_velocity=command_velocity_sum / steps,
+                projected_forward_speed=distance / (steps * env.cfg.control_dt),
                 command_forward=float(env.command[0]),
                 varied=varied,
                 palm_contact_rate=palm / steps,
+                forbidden_contact_steps=forbidden_steps,
+                tip_normal_force_mean_n=(force_sum / steps).tolist(),
+                load_bearing_fraction=(loaded_count / steps).tolist(),
+                geometric_contact_fraction=(geometric_count / steps).tolist(),
+                loaded_touchdowns=touchdown_count.astype(int).tolist(),
+                action_absolute_mean=(action_abs_sum / steps).tolist(),
+                action_saturation_fraction=(action_saturated / steps).tolist(),
+                index_joint_margin_mean_rad=(index_joint_margin_sum / steps).tolist(),
+                index_joint_near_limit_fraction=(index_joint_near_limit / steps).tolist(),
                 fell=bool(done),
                 physical_steps=steps,
             )
@@ -143,6 +210,7 @@ def train(
     cfg = load_config(config_name)
     if backend_override is not None:
         cfg["sim_backend"] = backend_override
+    fingerprints = artifact_hashes(cfg)
     torch.manual_seed(seed)
     np.random.seed(seed)
     t0 = time.monotonic()
@@ -164,6 +232,7 @@ def train(
         )
     )
     obs_np, state_np = env.reset()
+    exploration_state = np.zeros((n, 20), dtype=np.float32)
     L = StateLayout(delay_steps=env_cfg.delay_steps)
     if state_np.shape[-1] != L.dim:
         raise ValueError(f"state layout {state_np.shape[-1]} != {L.dim}")
@@ -182,6 +251,18 @@ def train(
         control_offset=env.reference.control_offset,
         geometry_features=cfg.get("wm_geometry_features", False),
     ).to(learner_device)
+    if not resume and cfg.get("pretrained_world_model"):
+        pretrained_path = Path(cfg["pretrained_world_model"])
+        if pretrained_path.is_dir():
+            pretrained_path = pretrained_path / "checkpoint.pt"
+        pretrained = torch.load(pretrained_path, map_location="cpu", weights_only=False)
+        if pretrained.get("dynamics_version") != DYNAMICS_VERSION:
+            raise ValueError("pretrained world model uses a different dynamics version")
+        if (pretrained.get("stance_sha256"), pretrained.get("mjcf_sha256")) != (
+            fingerprints["stance_sha256"], fingerprints["mjcf_sha256"]
+        ):
+            raise ValueError("pretrained world model uses a different stance or MJCF")
+        dynamics.load_state_dict(pretrained["dynamics"])
     wm = WorldModelTrainer(
         dynamics,
         cfg.get("wm_lr", 2e-4),
@@ -208,6 +289,7 @@ def train(
         version=env_cfg.reward,
         lift_weight=env_cfg.lift_weight,
         progress_weight=env_cfg.progress_weight,
+        yaw_weight=env_cfg.yaw_weight,
         effort_gain=torch.as_tensor(
             env.reference.base_gain, dtype=torch.float32, device=learner_device
         ),
@@ -221,6 +303,7 @@ def train(
         lr=cfg.get("actor_lr", 2e-4),
         grad_clip=cfg.get("grad_clip", 1.0),
     )
+    dmo = DmoTrainer(bptt, env_cfg, batch_size=int(cfg.get("actor_batch_size", 8))) if cfg["method"] == "dmo" else None
     ppo = PPOTrainer(
         actor,
         critic,
@@ -232,15 +315,43 @@ def train(
         grad_clip=cfg.get("grad_clip", 1.0),
     )
     replay = make_buffer(n, int(cfg.get("replay_capacity", 2048)), env.obs_dim, env.state_dim)
+    jacobian_pool = None
+    if cfg.get("jacobian_labels"):
+        with np.load(cfg["jacobian_labels"]) as labels, np.load(cfg["jacobian_experience"]) as experience:
+            metadata = json.loads(str(experience["metadata"]))
+            if (metadata.get("stance_sha256"), metadata.get("mjcf_sha256")) != (
+                fingerprints["stance_sha256"], fingerprints["mjcf_sha256"]
+            ):
+                raise ValueError("Jacobian experience uses incompatible physical assets")
+            valid = experience["valid"].reshape(-1)
+            states = experience["state"].reshape(-1, L.dim)[valid]
+            actions = experience["action"].reshape(-1, 20)[valid]
+            stable = labels["stable"] & (np.linalg.norm(labels["derivative"], axis=1) <= 0.5)
+            ids = labels["index"][stable]
+            if not len(ids) or np.max(ids) >= len(states):
+                raise ValueError("no valid physical Jacobian labels")
+            label_meta = json.loads(str(labels["metadata"]))
+            if label_meta["source_count"] != len(states):
+                raise ValueError("Jacobian labels do not match physical experience")
+            jacobian_pool = (
+                torch.as_tensor(states[ids].copy(), device=learner_device),
+                torch.as_tensor(actions[ids].copy(), device=learner_device),
+                torch.as_tensor(labels["direction"][stable].copy(), device=learner_device),
+                torch.as_tensor(labels["derivative"][stable].copy(), device=learner_device),
+                float(label_meta["epsilon_effective_rad"]),
+            )
     root = Path(result_root or ROOT / "outputs/runs")
     if resume:
         run_dir = root / resume
         checkpoint = torch.load(run_dir / "checkpoint.pt", map_location="cpu", weights_only=False)
         if checkpoint.get("dynamics_version") != DYNAMICS_VERSION:
             raise ValueError("checkpoint uses incompatible world-model physics; start a new run")
+        if checkpoint.get("artifact_hashes") != fingerprints:
+            raise ValueError("checkpoint posture, MJCF or configuration hashes differ")
         if checkpoint["config"] != cfg or checkpoint["seed"] != seed:
             raise ValueError("resume config or seed mismatch")
         actor.load_state_dict(checkpoint["actor"])
+        bptt.horizon = checkpoint.get("policy_horizon", bptt.horizon)
         critic.load_state_dict(checkpoint["critic"])
         dynamics.load_state_dict(checkpoint["dynamics"])
         wm.optimizer.load_state_dict(checkpoint["wm_optimizer"])
@@ -250,6 +361,10 @@ def train(
         ppo.log_std.data.copy_(checkpoint["ppo_log_std"])
         replay._storage = checkpoint["replay_storage"]
         replay._step, replay.num_transitions = checkpoint["replay_step"], checkpoint["replay_count"]
+        if "env_snapshot" not in checkpoint:
+            raise ValueError("checkpoint lacks the physical controller snapshot")
+        obs_np, state_np = env.restore(checkpoint["env_snapshot"])
+        exploration_state = checkpoint.get("exploration_state", exploration_state)
         torch.set_rng_state(checkpoint["torch_rng"])
         if learner_device.type == "cuda" and checkpoint.get("cuda_rng_states") is not None:
             torch.cuda.set_rng_state_all(checkpoint["cuda_rng_states"])
@@ -257,13 +372,17 @@ def train(
         start_iteration = checkpoint["iteration"] + 1
         physical_steps = checkpoint["physical_steps"]
         imagined_steps = checkpoint["imagined_steps"]
+        physical_gradient_steps = checkpoint.get("physical_gradient_steps", 0)
         evaluation_physical_steps = checkpoint.get("evaluation_physical_steps", 0)
+        best_score = checkpoint.get("best_score", float("-inf"))
     else:
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8]
         run_dir = root / run_id
         run_dir.mkdir(parents=True, exist_ok=False)
         start_iteration = physical_steps = imagined_steps = evaluation_physical_steps = 0
-    (run_dir / "config.json").write_text(json.dumps(dict(config=cfg, seed=seed), indent=2))
+        physical_gradient_steps = 0
+        best_score = float("-inf")
+    (run_dir / "config.json").write_text(json.dumps(dict(config=cfg, seed=seed, artifact_hashes=fingerprints), indent=2))
     logs = run_dir / "metrics.jsonl"
     wandb_run = None
     if cfg.get("logging_backend", "local") == "wandb" and os.environ.get("WANDB_API_KEY"):
@@ -282,10 +401,10 @@ def train(
     max_iters = int(cfg.get("max_iterations", 100))
     max_seconds = float(cfg.get("max_runtime_seconds", 3600))
     method = cfg["method"]
-    if method not in {"dwm", "ppo", "wm"}:
+    if method not in {"dwm", "dmo", "ppo", "wm"}:
         raise ValueError(f"unknown method {method}")
 
-    def save_checkpoint(iteration):
+    def save_checkpoint(iteration, name="checkpoint.pt"):
         atomic_save(
             dict(
                 config=cfg,
@@ -294,10 +413,14 @@ def train(
                 physical_steps=physical_steps,
                 evaluation_physical_steps=evaluation_physical_steps,
                 imagined_steps=imagined_steps,
+                physical_gradient_steps=physical_gradient_steps,
+                policy_horizon=bptt.horizon,
+                best_score=best_score,
                 actor=actor.state_dict(),
                 critic=critic.state_dict(),
                 dynamics=dynamics.state_dict(),
                 dynamics_version=DYNAMICS_VERSION,
+                artifact_hashes=fingerprints,
                 wm_optimizer=wm.optimizer.state_dict(),
                 actor_optimizer=bptt.actor_optimizer.state_dict(),
                 critic_optimizer=bptt.critic_optimizer.state_dict(),
@@ -306,16 +429,34 @@ def train(
                 replay_storage=replay._storage,
                 replay_step=replay._step,
                 replay_count=replay.num_transitions,
+                env_snapshot=env.snapshot(),
+                exploration_state=exploration_state,
                 torch_rng=torch.get_rng_state(),
                 cuda_rng_states=torch.cuda.get_rng_state_all()
                 if learner_device.type == "cuda"
                 else None,
                 numpy_rng=np.random.get_state(),
             ),
-            run_dir / "checkpoint.pt",
+            run_dir / name,
         )
         if checkpoint_callback is not None:
             checkpoint_callback()
+
+    if not resume:
+        baseline = evaluate(actor, cfg, seeds=(1000, 1001, 1002), varied=True)
+        evaluation_physical_steps += sum(x["physical_steps"] for x in baseline)
+        best_score = float(np.mean([
+            x["forward_distance"] - 0.2 * x["fell"] - 0.02 * x["forbidden_contact_steps"]
+            for x in baseline
+        ]))
+        (run_dir / "baseline_evaluation.json").write_text(json.dumps(baseline, indent=2) + "\n")
+        save_checkpoint(-1, "best_checkpoint.pt")
+    best_actor_state = copy.deepcopy(actor.state_dict())
+    best_actor_optimizer_state = copy.deepcopy(bptt.actor_optimizer.state_dict())
+    if resume and (run_dir / "best_checkpoint.pt").exists():
+        best_payload = torch.load(run_dir / "best_checkpoint.pt", map_location="cpu", weights_only=False)
+        best_actor_state = best_payload["actor"]
+        best_actor_optimizer_state = best_payload["actor_optimizer"]
 
     last_iteration = last_checkpoint_iteration = start_iteration - 1
     for iteration in range(start_iteration, max_iters):
@@ -335,6 +476,11 @@ def train(
         command_forward_velocity_total = 0.0
         velocity_error_total = 0.0
         action_magnitude_total = 0.0
+        action_absolute_total = np.zeros(20)
+        action_saturation_total = np.zeros(20)
+        tip_force_total = np.zeros(5)
+        load_bearing_total = np.zeros(5)
+        index_margin_total = np.zeros(4)
         completed_episodes = 0
         falls = 0
         collect_start = time.monotonic()
@@ -349,20 +495,21 @@ def train(
                 action_t, logp_t = ppo.act(obs_t)
             elif method == "wm" or physical_steps < cfg.get("warmup_steps", 0):
                 warmup_limit = float(cfg.get("warmup_action_limit", 0.15))
-                action_t = torch.empty(n, 20, device=learner_device).uniform_(
-                    -warmup_limit, warmup_limit
-                )
+                rho = float(cfg.get("exploration_rho", 0.0))
+                exploration_state = rho * exploration_state + np.sqrt(1 - rho**2) * np.random.normal(
+                    size=exploration_state.shape
+                ).astype(np.float32) * warmup_limit
+                action_t = torch.as_tensor(np.clip(exploration_state, -warmup_limit, warmup_limit), device=learner_device)
                 logp_t = torch.zeros(n, device=learner_device)
             else:
                 with torch.no_grad():
                     action_t = actor(obs_t)
-                    if method == "dwm" and cfg.get("exploration_std", 0) > 0:
-                        action_t = torch.clamp(
-                            action_t
-                            + torch.randn_like(action_t) * float(cfg["exploration_std"]),
-                            -1,
-                            1,
-                        )
+                    if method in {"dwm", "dmo"} and cfg.get("exploration_std", 0) > 0:
+                        rho = float(cfg.get("exploration_rho", 0.0))
+                        exploration_state = rho * exploration_state + np.sqrt(1 - rho**2) * np.random.normal(
+                            size=exploration_state.shape
+                        ).astype(np.float32) * float(cfg["exploration_std"])
+                        action_t = torch.clamp(action_t + torch.as_tensor(exploration_state, device=learner_device), -1, 1)
                 logp_t = torch.zeros(n, device=learner_device)
             next_obs, next_state, reward_np, terminated, truncated, infos = env.step(
                 action_t.detach().cpu().numpy()
@@ -404,17 +551,29 @@ def train(
                 for name, value in info["components"].items():
                     component_totals[name] = component_totals.get(name, 0.0) + float(value)
                 fingertip_contact_total += float(np.sum(info["contacts"]))
+                tip_force_total += info["tip_forces_n"]
+                load_bearing_total += info["tip_forces_n"] >= 0.15
                 palm_contact_total += int(info["palm_contact"])
                 forward_velocity_total += float(info["velocity"][0])
                 command_forward_velocity_total += float(info["control_velocity"][0])
                 velocity_error_total += float(
                     np.linalg.norm(info["control_velocity"][:2] - commands[j, :2])
                 )
-                action_magnitude_total += float(np.linalg.norm(action_t[j].detach().cpu().numpy()))
+                action_np = action_t[j].detach().cpu().numpy()
+                action_magnitude_total += float(np.linalg.norm(action_np))
+                action_absolute_total += np.abs(action_np)
+                action_saturation_total += np.abs(action_np) >= 0.95
+                if backend == "cpu":
+                    q_index = env.envs[j].data.qpos[env.envs[j].qidx][4:8]
+                    index_margin_total += np.minimum(
+                        q_index - env.reference.limits[4:8, 0],
+                        env.reference.limits[4:8, 1] - q_index,
+                    )
                 completed_episodes += int(terminated[j] or truncated[j])
                 falls += int(terminated[j])
             done_mask = terminated | truncated
             if done_mask.any():
+                exploration_state[done_mask] = 0
                 reset_obs, reset_state = env.reset_done(done_mask)
                 next_obs[done_mask], next_state[done_mask] = (
                     reset_obs[done_mask],
@@ -440,6 +599,7 @@ def train(
             "lift_weight": lift_weight,
             "evaluation_physical_steps": evaluation_physical_steps,
             "imagined_steps": imagined_steps,
+            "physical_gradient_steps": physical_gradient_steps,
             "physical_reward_mean": float(np.mean(physical_rewards)),
             "reward_components_mean": {
                 key: value / len(physical_rewards) for key, value in component_totals.items()
@@ -451,6 +611,11 @@ def train(
             / len(physical_rewards),
             "velocity_tracking_error_mean": velocity_error_total / len(physical_rewards),
             "action_magnitude_mean": action_magnitude_total / len(physical_rewards),
+            "action_absolute_mean": (action_absolute_total / len(physical_rewards)).tolist(),
+            "action_saturation_fraction": (action_saturation_total / len(physical_rewards)).tolist(),
+            "tip_normal_force_mean_n": (tip_force_total / len(physical_rewards)).tolist(),
+            "load_bearing_fraction": (load_bearing_total / len(physical_rewards)).tolist(),
+            "index_joint_margin_mean_rad": (index_margin_total / len(physical_rewards)).tolist() if backend == "cpu" else None,
             "completed_episodes": completed_episodes,
             "falls": falls,
             "wall_seconds": time.monotonic() - t0,
@@ -478,7 +643,7 @@ def train(
                 )
             )
             stats["policy_optimization_seconds"] = time.monotonic() - policy_start
-        elif method in {"dwm", "wm"} and physical_steps >= cfg.get("warmup_steps", 128):
+        elif method in {"dwm", "dmo", "wm"} and physical_steps >= cfg.get("warmup_steps", 128):
             wm_start = time.monotonic()
             for _ in range(int(cfg.get("wm_batches", 2))):
                 sample = (
@@ -490,36 +655,73 @@ def train(
                         int(cfg.get("wm_horizon", 1)), int(cfg.get("wm_batch_size", 32))
                     )
                 )
+                jacobian_batch = None
+                if jacobian_pool is not None:
+                    count = int(cfg.get("jacobian_label_batch_size", 32))
+                    ids = torch.randint(len(jacobian_pool[0]), (count,), device=learner_device)
+                    jacobian_batch = tuple(item[ids] for item in jacobian_pool[:4]) + (jacobian_pool[4],)
                 stats.update(
                     wm.update(
                         sample["state"].to(learner_device),
                         sample["action"].to(learner_device),
                         sample["next_state"].to(learner_device),
                         limits,
+                        jacobian_batch=jacobian_batch,
+                        jacobian_weight=float(cfg.get("jacobian_weight", 0.0)),
                     )
                 )
             stats["world_model_optimization_seconds"] = time.monotonic() - wm_start
-            if method == "dwm":
+            if method in {"dwm", "dmo"}:
                 expected = int(cfg.get("actor_batch_size", 32)) * int(cfg.get("horizon", 8))
-                if imagined_steps + expected <= max_imagined:
+                if method == "dmo" or imagined_steps + expected <= max_imagined:
                     policy_start = time.monotonic()
-                    start = replay.sample(1, int(cfg.get("actor_batch_size", 32)))[:, 0]
-                    stats.update(
-                        bptt.update(
-                            start["state"].to(learner_device),
-                            start["obs"].to(learner_device),
-                            limits,
-                        )
+                    start, stable_fraction = sample_actor_starts(
+                        replay, L, int(cfg.get("actor_batch_size", 32)), env.reference.nominal_height
                     )
-                    imagined_steps += stats["imagined_transitions"]
+                    stats["stable_actor_start_fraction"] = stable_fraction
+                    initial_state = start["state"].to(learner_device)
+                    initial_obs = start["obs"].to(learner_device)
+                    if method == "dmo":
+                        stats.update(dmo.update(
+                            initial_state, initial_obs, limits,
+                            probe=iteration % int(cfg.get("policy_probe_interval", 10)) == 0,
+                        ))
+                        physical_gradient_steps += stats["physical_gradient_transitions"]
+                    else:
+                        stats.update(bptt.update(initial_state, initial_obs, limits))
+                        imagined_steps += stats["imagined_transitions"]
                     stats["imagined_steps"] = imagined_steps
+                    stats["physical_gradient_steps"] = physical_gradient_steps
                     stats["policy_optimization_seconds"] = time.monotonic() - policy_start
         if iteration % int(cfg.get("evaluation_interval", 10)) == 0:
             eval_start = time.monotonic()
-            stats["evaluation"] = evaluate(actor, cfg, seeds=(1000, 1001), max_steps=100)
+            stats["evaluation"] = evaluate(actor, cfg, seeds=(1000, 1001, 1002), varied=True)
             evaluation_physical_steps += sum(x["physical_steps"] for x in stats["evaluation"])
             stats["evaluation_physical_steps"] = evaluation_physical_steps
             stats["evaluation_seconds"] = time.monotonic() - eval_start
+            score = float(np.mean([
+                x["forward_distance"] - 0.2 * x["fell"] - 0.02 * x["forbidden_contact_steps"]
+                for x in stats["evaluation"]
+            ]))
+            stats["physical_selection_score"] = score
+            if score > best_score:
+                best_score = score
+                save_checkpoint(iteration, "best_checkpoint.pt")
+                best_actor_state = copy.deepcopy(actor.state_dict())
+                best_actor_optimizer_state = copy.deepcopy(bptt.actor_optimizer.state_dict())
+            elif method == "dmo" and score < best_score - 0.02:
+                actor.load_state_dict(best_actor_state)
+                bptt.actor_optimizer.load_state_dict(best_actor_optimizer_state)
+                stats["policy_rollback_to_best"] = True
+            if method == "dmo" and all(not x["fell"] and x["forbidden_contact_steps"] == 0 for x in stats["evaluation"]):
+                speed = float(np.mean([x["projected_forward_speed"] for x in stats["evaluation"]]))
+                if speed >= 0.01:
+                    bptt.horizon = min(int(cfg.get("max_horizon", 32)), 32)
+                elif speed >= 0.005:
+                    bptt.horizon = min(int(cfg.get("max_horizon", 32)), 16)
+                elif speed >= 0.002:
+                    bptt.horizon = min(int(cfg.get("max_horizon", 32)), 8)
+            stats["policy_horizon"] = bptt.horizon
         hourly_rate = cfg.get("gpu_hourly_rate_usd") or os.environ.get("WUJI_GPU_HOURLY_RATE")
         if hourly_rate is not None:
             stats["estimated_gpu_cost_usd"] = (time.monotonic() - t0) / 3600 * float(hourly_rate)

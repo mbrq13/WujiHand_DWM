@@ -1,0 +1,55 @@
+method: dmo
+num_envs: 8
+sim_backend: cpu
+learner_device: cpu
+env:
+  task: forward
+  reward: v2
+  episode_seconds: 20.0
+  command: [0.05, 0.0, 0.0]
+  domain_randomization: false
+  yaw_weight: 0.0
+  progress_weight: 0.0
+actor_hidden: [512, 256, 128]
+critic_hidden: [256, 128, 64]
+model_hidden: [512, 512, 256]
+wm_geometry_features: true
+wm_stratified_replay: true
+wm_loss_weights:
+  root_position: 1.0
+  root_orientation: 1.0
+  joint_position: 1.0
+  base_linear_velocity: 2.0
+  base_angular_velocity: 1.0
+  joint_velocity: 1.0
+  tip_position: 1.0
+  tip_contact: 0.5
+  tip_force: 0.5
+  forbidden_contact: 1.0
+replay_capacity: 2048
+warmup_steps: 512
+warmup_action_limit: 0.35
+exploration_std: 0.12
+exploration_rho: 0.94
+wm_batch_size: 64
+wm_batches: 4
+wm_horizon: 4
+actor_batch_size: 8
+horizon: 4
+max_horizon: 32
+policy_probe_interval: 1
+rollout_steps: 16
+max_physical_steps: 24000
+max_iterations: 1000
+max_runtime_seconds: 1800
+evaluation_interval: 10
+checkpoint_interval: 10
+gamma: 0.99
+lam: 0.95
+grad_clip: 1.0
+logging_backend: local
+pretrained_world_model: outputs/manual_wm_pretrain
+jacobian_experience: outputs/experience/manual_train_64k.npz
+jacobian_labels: outputs/experience/manual_jacobian_labels.npz
+jacobian_label_batch_size: 32
+jacobian_weight: 0.05
