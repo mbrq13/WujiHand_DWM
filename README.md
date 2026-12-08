@@ -1,72 +1,59 @@
 # WUJI Hand DWM
 
-Reference-free WUJI right-hand locomotion with a physical MuJoCo environment, online world-model learning, imagined BPTT actor-critic updates, and a physical PPO baseline. This is a research implementation in progress; see [implementation status](docs/IMPLEMENTATION_STATUS.md) before using results.
+**Can a robotic hand learn to move on its fingertips using a differentiable world model?** This research prototype adapts the world-model control loop of [SuperMimic](https://github.com/HybridRobotics/supermimic) to a right WUJI hand in MuJoCo, with the self-supported locomotion task motivated by [*Fingers as Legs*](https://arxiv.org/abs/2609.17172).
 
-## Setup
+> **Current status:** the simulated starting stance and training pipeline work. A reliable learned walking policy has **not** been demonstrated. Results below are simulation experiments, not hardware results.
 
-Requires `uv` and Python 3.13. The dependency script downloads pinned public repositories to ignored `outputs/repositories/` and refuses dirty checkouts.
+<p align="center">
+  <img src="docs/assets/stance/nominal_front.png" alt="Front view of the five-fingertip WUJI starting stance in MuJoCo" width="48%">
+  <img src="docs/assets/stance/nominal_side.png" alt="Side view of the WUJI starting stance in MuJoCo" width="48%">
+</p>
+<p align="center"><em>Calibrated 302r10 starting stance: all five fingertips support the hand before policy training.</em></p>
 
-No remote has been created. From a copy or clone of this directory, run:
+## The idea
 
-```bash
-cd WujiHand_DWM
-python3 scripts/download_dependencies.py
-uv sync --frozen
-uv run python scripts/prepare_assets.py
+A walking hand must repeatedly free a finger while the other four support its body. This repository builds that problem in a first-generation [WUJI MuJoCo model](https://github.com/wuji-technology/mujoco-sim), then explores whether a learned dynamics model can help train a controller with fewer physical simulator interactions. The controller receives a velocity command; there is no prescribed stepping sequence or reference motion.
+
+```mermaid
+flowchart LR
+    A[WUJI hand<br/>physical MuJoCo] -->|transitions| B[Replay data]
+    B --> C[Learned<br/>world model]
+    C -->|predicted trajectories| D[Actor update<br/>through the model]
+    D --> E[Velocity-command policy]
+    E -->|joint targets| A
+    A --> F[PPO baseline]
+    A -.-> G[Experimental physical-gradient update]
 ```
 
-The MJLab Research and MuJoCo Warp dependencies are available with `uv sync --frozen --extra gpu`; local CPU training does not require CUDA. The generated first-generation model lives in `outputs/assets/` and references downloaded WUJI meshes with a relative path.
+The world model predicts generalized-coordinate dynamics and contact-related signals. The actor learns through short model rollouts with backpropagation through time; PPO provides a physical-simulation baseline. A separate experimental path tests physical gradients. [Architecture](docs/ARCHITECTURE.md) · [World model](docs/WORLD_MODEL.md) · [Training method](docs/BPTT_TRAINING.md)
 
-## Local commands
+## What has been tested
 
-```bash
-uv run wuji-dwm smoke --steps 100
-uv run python scripts/view_hand.py
-uv run python scripts/pose_editor.py
-uv run python scripts/pose_editor.py --load outputs/manual_stance.json
-uv run python scripts/search_morphology.py --count 768
-MUJOCO_GL=egl uv run python scripts/render_morphology.py 528 302 564
-uv run python scripts/refine_nominal_stance.py --select 10
-uv run python scripts/render_lateral_profiles.py
-uv run python scripts/prepare_assets.py
-uv run python scripts/calibrate_stance.py  # settle for four seconds and update the control frame
-uv run python scripts/prepare_assets.py  # synchronize the generated MJCF root with calibration
-uv run python scripts/validate_nominal_stance.py
-uv run wuji-dwm benchmark --steps 1000
-uv run --extra gpu python scripts/mjlab_smoke.py --device cpu --num-envs 2 --steps 20
-uv run wuji-dwm train --config smoke --seed 42
-uv run wuji-dwm train --config forward_dwm --seed 42
-uv run wuji-dwm train --config forward_ppo --seed 42
-uv run wuji-dwm train --config forward_dwm --seed 42 --resume RUN_ID
-uv run wuji-dwm evaluate outputs/runs/RUN_ID --seeds 1000 1001 1002
-uv run wuji-dwm diagnose outputs/runs/RUN_ID --horizon 8
-uv run wuji-dwm play outputs/runs/RUN_ID
-MUJOCO_GL=egl uv run wuji-dwm video outputs/runs/RUN_ID --output outputs/videos/RUN_ID.mp4
-uv run wuji-dwm export outputs/runs/RUN_ID --output outputs/checkpoints/RUN_ID_actor.pt
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest -q
-```
+| Milestone | Evidence | Reading |
+| --- | --- | --- |
+| Starting stance | Five fingertip contacts held for **20 s** with fixed targets and **0.173 mm** root drift; each finger passed an individual lift-and-replant probe. | [Stance study](docs/STANCE_OPTIMIZATION.md) |
+| World-model training | Replay, multi-step prediction, contact outputs and differentiable actor updates run in local and GPU probes. Prediction under learned actions still needs stronger validation. | [Model diagnostics](docs/WORLD_MODEL.md) |
+| Learned control | An H100 DWM run collected **1.18M physical transitions**; its final policy fell after 34 steps in CPU evaluation. An exploratory physical-gradient run moved forward in three 20 s evaluations but made forbidden contacts on **892–952 of 1,000 steps** per episode. Neither is a walking result. | [Experiment log and video](docs/EXPERIMENTS.md#exploratory-physical-gradient-run) |
 
-Local training defaults to independent CPU MuJoCo environments. Set `sim_backend: mjlab_warp` and `sim_device: cpu` in a copied experiment YAML to exercise batched MJLab physics locally; short online DWM, PPO, and V2 randomized runs completed with this path. The [optimized claw stance](docs/STANCE_OPTIMIZATION.md) retains a rear thumb and flexed little finger, with three forward, inward-curved digits. It uses five effective fingertip contacts at reset, completed a 20-second fixed-target episode with 0.173 mm root drift, and passed individual lift and replant probes for all five fingers. A local refinement of candidate 302 improved index abduction reserve from 0.015 to 0.095 rad and enabled a forward index replant while retaining all five contacts. The four-second calibration records settled root and joint positions, then derives the stance-aligned control frame and footprint. This simulated stance lacks the paper's payload and measured actuator calibration; it is not a learned controller. The 20-joint policy observation follows the paper's 8-frame, 49-value history (392 values). The privileged world-model state has 196 values, including controller delay/filter state, reward history, palm and other-link contacts, and randomized physical parameters.
+[▶ Watch the 20 s exploratory rollout](docs/assets/experiments/20261207_dmo_final_rollout.mp4) · [View its learning curves](docs/assets/experiments/20261207_dmo_learning_curves.png). The video shows a failed research probe with persistent forbidden contacts.
 
-To set your own initial pose, run `uv run python scripts/pose_editor.py` and click its MuJoCo window. The editor starts paused so joint edits move the hand immediately. Drag the actuator sliders in the left **Control** panel, or select a joint with LEFT/RIGHT or `[`/`]` and change it with UP/DOWN or J/K. Move the initial root with I/M (world X), U/O (world Y), and T/G (height); rotate it with Q/E, A/D, and Z/X. Press SPACE to run or pause physics, R to reset to the edited initial pose, and S to save joints and root to ignored `outputs/manual_stance.json`. Reopen it with `uv run python scripts/pose_editor.py --load outputs/manual_stance.json`. The editor drives position actuators directly, without the policy's delay/filter pipeline.
+<p align="center">
+  <img src="docs/assets/stance/nominal_top_labeled.png" alt="Top view of the WUJI hand and diagram of the five fingertip support polygon" width="88%">
+</p>
+<p align="center"><em>The five-contact footprint and center of mass in the stance-aligned frame.</em></p>
 
-## Cloud
+## Research checklist
 
-The Modal image installs Python 3.13, uv, pinned upstream sources, MJLab Research, MuJoCo Warp, and this package. Remote training uses one H100 container at a time with batched MJLab MuJoCo Warp physics; actor, critic, and world model run on the GPU. Replay storage remains on CPU. The earlier L4 probe completed 2,048 physical and 6,656 imagined transitions. A bounded H100 V2 run reached 278,016 physical transitions but was stopped early because its high lift reward dominated velocity tracking. The corrected H100 run `20261204T234155Z_bbaeeab5` completed 1,182,528 physical and 786,432 imagined transitions in 1,650 runner seconds. Its final checkpoint fell after 34 steps and moved 5.3 cm backward in CPU evaluation. None of these runs demonstrates stable locomotion.
+- [x] Build the floating-base hand environment and calibrate a five-contact initial stance.
+- [x] Implement physical PPO, a generalized-coordinate world model and model-based actor training.
+- [x] Run bounded GPU training probes and record physical evaluations.
+- [ ] Validate multi-step model predictions and action gradients across contact changes.
+- [ ] Learn stable, command-following fingertip locomotion without forbidden contacts.
+- [ ] Compare PPO and world-model control across multiple seeds and equal physical-interaction budgets.
+- [ ] Calibrate actuator response and payload before making hardware-transfer claims.
 
-```bash
-uv sync --frozen --extra cloud
-uv run modal run cloud/modal_app.py::check --steps 20
-uv run modal run cloud/modal_app.py::train --config forward_dwm_probe --seed 42
-```
+## Explore and reproduce
 
-The first remote DWM probe has completed. Modal exposes only `check` and `train`; evaluation and video can run locally after downloading the checkpoint. Each new Modal invocation consumes cloud resources. See [Modal setup](docs/MODAL_SETUP.md).
+Start with the [local quickstart](docs/QUICKSTART.md). Detailed commands, dependencies, cloud runs and evaluation live in the [documentation index](docs/README.md). The repository tracks the stance figures and a small exploratory evaluation video; training checkpoints and bulk replay data remain outside Git.
 
-## Research sources
-
-- [SuperMimic project](https://supermimic.github.io/) and [official implementation](https://github.com/HybridRobotics/supermimic)
-- [Fingers as Legs paper](https://arxiv.org/pdf/2609.17172)
-- [WUJI MuJoCo model](https://github.com/wuji-technology/mujoco-sim)
-- [MJLab Research](https://github.com/HybridRobotics/mjlab_research)
-
-See [architecture](docs/ARCHITECTURE.md), [upstream adaptation](docs/UPSTREAM_ADAPTATION.md), and [reward design](docs/REWARD_DESIGN.md).
+**Research basis:** [SuperMimic](https://github.com/HybridRobotics/supermimic) for the differentiable world-model training approach; [*Fingers as Legs*](https://arxiv.org/abs/2609.17172) for the hand-locomotion task and reward inspiration; [WUJI MuJoCo model](https://github.com/wuji-technology/mujoco-sim) for the simulated hand. This is an independent adaptation, not a reproduction of either paper. See [upstream adaptation](docs/UPSTREAM_ADAPTATION.md), [third-party notices](THIRD_PARTY_NOTICES.md) and [license](LICENSE).

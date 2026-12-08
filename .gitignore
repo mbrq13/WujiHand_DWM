@@ -15,6 +15,7 @@ wandb/
 *.pt
 *.pth
 *.mp4
+!docs/assets/experiments/*.mp4
 *.avi
 *.npy
 *.npz

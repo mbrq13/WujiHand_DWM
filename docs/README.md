@@ -1,0 +1,18 @@
+# Documentation
+
+The [project README](../README.md) is the public overview. These notes contain the implementation and reproduction details.
+
+| Topic | Document |
+| --- | --- |
+| Local installation and first run | [Quickstart](QUICKSTART.md) |
+| Starting pose, contact search and figures | [Stance optimization](STANCE_OPTIMIZATION.md) |
+| Simulation, controller and observation | [WUJI environment](WUJI_ENVIRONMENT.md) |
+| Components and data flow | [Architecture](ARCHITECTURE.md) |
+| World model and diagnostics | [World model](WORLD_MODEL.md) |
+| Actor training | [BPTT training](BPTT_TRAINING.md) |
+| Rewards | [Reward design](REWARD_DESIGN.md) |
+| Experiments and evaluation | [Experiments](EXPERIMENTS.md) |
+| Cloud setup | [Modal setup](MODAL_SETUP.md) |
+| Upstream relationship | [Upstream adaptation](UPSTREAM_ADAPTATION.md) |
+| Current gaps | [Implementation status](IMPLEMENTATION_STATUS.md) |
+| Known issues | [Troubleshooting](TROUBLESHOOTING.md) |

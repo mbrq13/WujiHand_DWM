@@ -9,3 +9,15 @@ Every run enforces maximum physical steps, iterations, wall time, and imagined t
 For completed runs, `uv run --extra viz python scripts/plot_runs.py outputs/runs/RUN_A outputs/runs/RUN_B --x-axis physical_steps --output outputs/plots/comparison.png` produces a physical-reward curve. `--x-axis` also accepts `wall_seconds`, `gpu_hours` and `estimated_gpu_cost_usd` when those fields were recorded.
 
 The checkpoint retains replay and optimizer state. `wuji-dwm export` saves the actor and its running observation-normalization state; the CPU integration test confirms exported actions match the checkpoint actor. `wuji-dwm play` supports keyboard reset (R) and forward/lateral command changes (I/K and J/L).
+
+## Exploratory physical-gradient run
+
+The 2026-12-07 H100 run `20261207T020833Z_23ec2403` used the experimental `dmo` path, a pretrained world model and Jacobian labels. It is **not** the imagined-rollout DWM result. The run recorded 1,429,504 physical training transitions; physical-gradient steps and evaluation interactions are counted separately in its logs. The configuration used seed 42 and did not enable domain randomization during training. This is a single-run probe, not a benchmark.
+
+In final physical MuJoCo evaluations with varied settings and seeds 1000–1002, the policy moved 0.139–0.142 m forward over 20 s and did not trigger the fall condition. It also produced forbidden contact on 892–952 of 1,000 steps per episode and did not consistently load all five fingertips. Thus forward displacement alone cannot be called successful fingertip locomotion. The zero-action baseline had no forbidden contacts in those three evaluations but moved slightly backward.
+
+![Exploratory DMO physical training curves](assets/experiments/20261207_dmo_learning_curves.png)
+
+[Watch the 20 s final-policy rollout](assets/experiments/20261207_dmo_final_rollout.mp4) · [Inspect the three final evaluation episodes](assets/experiments/20261207_dmo_final_evaluation.json). The plot and video are selected evidence from the run; the full checkpoint and metrics log remain in ignored `outputs/`.
+
+For the earlier imagined-rollout DWM path, run `20261204T234155Z_bbaeeab5` completed 1,182,528 physical and 786,432 imagined transitions. Its final checkpoint fell after 34 steps and moved 5.3 cm backward in CPU evaluation. These experiments do not yet support a PPO-versus-DWM performance comparison.
