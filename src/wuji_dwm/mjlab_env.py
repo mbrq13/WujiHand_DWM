@@ -162,6 +162,9 @@ class MjlabVectorEnv:
         pair = contacts.geom
         world = contacts.worldid.long()
         active = (contacts.dim > 0) & (contacts.dist <= 0) & (world >= 0) & (world < self.n)
+        # Warp reuses contact allocations. Slots >= nacon retain old dim/geom/
+        # world/efc values and must never contribute to labels or reward.
+        active &= torch.arange(contacts.dim.shape[0], device=self.device) < self.sim.data.nacon[0]
         ground = (pair[:, 0] == self.ground_id) | (pair[:, 1] == self.ground_id)
         other_geom = torch.where(pair[:, 0] == self.ground_id, pair[:, 1], pair[:, 0])
         body = self.geom_body[other_geom.clamp(0, self.model.ngeom - 1).long()]

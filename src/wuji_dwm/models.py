@@ -184,6 +184,7 @@ class Dynamics(nn.Module):
         reward_version="v1",
         control_offset=None,
         geometry_features=False,
+        action_limit=1.0,
     ):
         super().__init__()
         self.layout = layout
@@ -192,6 +193,7 @@ class Dynamics(nn.Module):
         self.filter_hz, self.substep_coeff = filter_hz, substep_coeff
         self.reward_version = reward_version
         self.geometry_features = geometry_features
+        self.action_limit = action_limit
         self.register_buffer(
             "control_offset",
             torch.as_tensor(
@@ -241,7 +243,7 @@ class Dynamics(nn.Module):
 
     def _controller_step(self, state, action, limits=None):
         L = self.layout
-        action = action.clamp(-1, 1)
+        action = action.clamp(-self.action_limit, self.action_limit)
         target = state[..., L.target] + self.action_scale * torch.tanh(action)
         if limits is not None:
             target = torch.maximum(torch.minimum(target, limits[:, 1]), limits[:, 0])

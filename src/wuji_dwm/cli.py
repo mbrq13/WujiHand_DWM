@@ -16,7 +16,7 @@ from .runner import evaluate, train
 
 def load_actor(run_dir, checkpoint="checkpoint.pt"):
     run_dir = Path(run_dir)
-    ck = torch.load(run_dir / checkpoint, map_location="cpu", weights_only=False)
+    ck = torch.load(run_dir / checkpoint, map_location="cpu", weights_only=False, mmap=True)
     cfg = ck["config"]
     env = WujiEnv(EnvConfig(**cfg["env"]))
     actor = Actor(env.obs_dim, tuple(cfg.get("actor_hidden", [512, 256, 128])))
@@ -144,9 +144,45 @@ def main():
     vm.add_argument("run_dir")
     vm.add_argument("--dataset", required=True)
     vm.add_argument("--max-windows", type=int, default=128)
+    motor = sub.add_parser("collect-motor", help="collect complete controller-consistent trajectories")
+    motor.add_argument("config")
+    motor.add_argument("--output", required=True)
+    motor.add_argument("--seed", type=int, default=42)
+    verify = sub.add_parser("verify-experience")
+    verify.add_argument("dataset")
+    gradient = sub.add_parser("audit-action-gradients")
+    gradient.add_argument("checkpoint")
+    gradient.add_argument("dataset")
+    gradient.add_argument("--output", required=True)
+    gradient.add_argument("--samples-per-group", type=int, default=4)
+    offline = sub.add_parser("finetune-experience")
+    offline.add_argument("checkpoint")
+    offline.add_argument("dataset")
+    offline.add_argument("--output", required=True)
+    offline.add_argument("--updates", type=int, default=300)
+    offline.add_argument("--horizon", type=int, default=4)
     a = p.parse_args()
     if a.command == "train":
         train(a.config, a.seed, a.resume, a.result_root)
+    elif a.command == "collect-motor":
+        from .research import collect_motor, coverage, verify_restoration
+        from .runner import load_config
+        print(json.dumps(collect_motor(load_config(a.config), a.output, a.seed), indent=2))
+        print(json.dumps(verify_restoration(a.output), indent=2))
+        coverage(a.output)
+    elif a.command == "verify-experience":
+        from .experience import verify_experience
+        from .research import verify_restoration
+        print(json.dumps(dict(integrity=verify_experience(a.dataset),
+                              restoration=verify_restoration(a.dataset)), indent=2))
+    elif a.command == "audit-action-gradients":
+        from .gradient_audit import audit
+        audit(a.checkpoint, a.dataset, a.output, samples_per_group=a.samples_per_group)
+        print(a.output)
+    elif a.command == "finetune-experience":
+        from .offline import finetune
+        finetune(a.checkpoint, a.dataset, a.output, updates=a.updates, horizon=a.horizon)
+        print(a.output)
     elif a.command == "smoke":
         env = WujiEnv()
         obs, state = env.reset()

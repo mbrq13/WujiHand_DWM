@@ -1,5 +1,6 @@
 """Idempotent, pinned source download with dirty-worktree protection."""
 
+import argparse
 import json
 import subprocess
 from pathlib import Path
@@ -13,13 +14,20 @@ def git(*args, cwd=None):
 
 
 def main():
-    DEST.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--research", action="store_true", help="also fetch study-only sources")
+    args = parser.parse_args()
     entries = json.loads((ROOT / "dependencies.lock.json").read_text())["repositories"]
     for name, spec in entries.items():
-        path = DEST / name
+        if spec.get("research_only", False) and not args.research:
+            continue
+        destination = ROOT / "third_party" if args.research else DEST
+        destination.mkdir(parents=True, exist_ok=True)
+        path = destination / name
         if not path.exists():
+            reference = ["--reference-if-able", str(DEST / name)] if (DEST / name).exists() else []
             subprocess.run(
-                ["git", "clone", "--filter=blob:none", spec["url"], str(path)], check=True
+                ["git", "clone", "--filter=blob:none", *reference, spec["url"], str(path)], check=True
             )
         if git("remote", "get-url", "origin", cwd=path) != spec["url"]:
             raise RuntimeError(f"{name}: origin mismatch")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from typing import NamedTuple
 
 import torch
 from torch import nn
@@ -11,7 +12,6 @@ from torch.distributions import Normal
 
 from .models import StateLayout, actor_frame
 from .reward import reward, termination_probability
-
 
 # Characteristic scales used to report comparable dimensionless prediction errors.
 # Orientation uses the sign-invariant mean squared quaternion-component error.
@@ -229,7 +229,7 @@ class BpttTrainer:
                 progress_weight=self.progress_weight,
                 yaw_weight=self.yaw_weight,
                 effort_gain=self.effort_gain,
-                effort_limit=self.effort_limit,
+                effort_limit=self.effort_limit, dt=self.dynamics.dt, action_limit=self.dynamics.action_limit,
             )
             done = termination_probability(next_state, self.layout, self.control_offset)
             ret = ret + self.gamma**t * survival * r
@@ -273,13 +273,28 @@ class BpttTrainer:
         )
 
 
+class PolicyProbe(NamedTuple):
+    returns: torch.Tensor
+    forbidden: torch.Tensor
+    falls: torch.Tensor
+    interactions: int
+    distance: float | None = None
+
+
 class DmoTrainer:
     """Physical MuJoCo forward, learned dynamics and reward backward."""
 
-    def __init__(self, bptt: BpttTrainer, env_config, batch_size=8, backend="cpu", sim_device="cpu"):
+    def __init__(self, bptt: BpttTrainer, env_config, batch_size=8, backend="cpu", sim_device="cpu",
+                 probe_protocol="replay_short"):
         from .env import WujiEnv
 
         self.bptt = bptt
+        if probe_protocol not in {"replay_short", "nominal_episode", "nominal_progress"}:
+            raise ValueError("unknown physical policy verification protocol")
+        self.probe_protocol, self.env_config = probe_protocol, env_config
+        self._nominal_probe_cache = None
+        if probe_protocol != "replay_short":
+            torch.set_num_threads(2)
         self.vector = None
         if backend == "mjlab_warp":
             from .mjlab_env import MjlabVectorEnv
@@ -288,12 +303,83 @@ class DmoTrainer:
         else:
             self.envs = [WujiEnv(env_config, seed=21000 + i) for i in range(batch_size)]
 
-    def _update_vector(self, initial_state, initial_obs, limits, warmstart=None, steps=None):
+    @torch.no_grad()
+    def _vector_probe(self, state, obs, warmstart, steps):
+        """Matched physical rollouts; no critic or model enters the acceptance test."""
+        if self.probe_protocol != "replay_short":
+            import copy
+
+            import mujoco
+            import numpy as np
+
+            from .env import WujiEnv
+            config = copy.deepcopy(self.env_config)
+            config.task, config.command, config.episode_seconds = "forward", (.05, 0., 0.), 20.
+            env = WujiEnv(config, seed=33000)
+            actor = copy.deepcopy(self.bptt.actor).cpu().eval()
+            observation, _ = env.reset()
+            initial_position = env.data.qpos[:3].copy()
+            forward = np.empty(3)
+            mujoco.mju_rotVecQuat(forward, np.array([1., 0., 0.]), env._control_quat())
+            forward[2] = 0
+            forward /= np.linalg.norm(forward)
+            total = forbidden = fallen = 0.
+            for t in range(round(config.episode_seconds / config.control_dt)):
+                action = actor(torch.as_tensor(observation)[None])[0].numpy()
+                observation, _, r, done, trunc, info = env.step(action)
+                total += self.bptt.gamma ** t * r
+                forbidden += bool(info["palm_contact"] or info["components"]["other"] < 0)
+                fallen += bool(done)
+                if done or trunc:
+                    break
+            distance = float(np.dot(env.data.qpos[:3] - initial_position, forward))
+            return PolicyProbe(state.new_tensor([total]), state.new_tensor([forbidden]),
+                               state.new_tensor([fallen]), t + 1, distance)
+        b, env = self.bptt, self.vector
+        env.restore_states(state, obs, warmstart, steps)
+        alive = torch.ones(len(state), device=state.device, dtype=torch.bool)
+        returns = torch.zeros(len(state), device=state.device)
+        forbidden = torch.zeros_like(returns)
+        falls = torch.zeros_like(returns)
+        horizon = max(32, b.horizon, env.cfg.delay_steps + 2)
+        interactions = 0
+        for t in range(horizon):
+            obs, _, r, done, trunc, components = env.step(b.actor(obs), tensor=True)
+            returns += b.gamma ** t * torch.where(alive, r, 0)
+            forbidden += alive * ((components["palm"] < 0) | (components["other"] < 0))
+            falls += alive * done
+            alive &= ~(done | trunc)
+            interactions += len(state)
+            if not bool(alive.any()):
+                break
+        return PolicyProbe(returns, forbidden, falls, interactions)
+
+    def _nominal_probe_key(self):
+        actor = self.bptt.actor
+        return (
+            self.env_config.lift_weight,
+            self.bptt.gamma,
+            tuple((id(tensor), tensor._version) for tensor in (*actor.parameters(), *actor.buffers())),
+        )
+
+    def _update_vector(self, initial_state, initial_obs, limits, warmstart=None, steps=None, probe=False):
         """Physical batched forward and model-only backward on the same states."""
         b, env = self.bptt, self.vector
         if initial_state.device != env.device:
             raise ValueError("DMO learner and physical vector must share a device")
         state, obs = initial_state.detach(), initial_obs.detach()
+        if probe:
+            import copy
+            probe_start = time.monotonic()
+            prior_actor = copy.deepcopy(b.actor.state_dict())
+            prior_optimizer = copy.deepcopy(b.actor_optimizer.state_dict())
+            cache_key = self._nominal_probe_key() if self.probe_protocol != "replay_short" else None
+            cache_hit = cache_key is not None and self._nominal_probe_cache is not None and self._nominal_probe_cache[0] == cache_key
+            if cache_hit:
+                before = self._nominal_probe_cache[1]._replace(interactions=0)
+            else:
+                before = self._vector_probe(state, obs, warmstart, steps)
+            probe_baseline_seconds = time.monotonic() - probe_start
         env.restore_states(state, obs, warmstart, steps)
         b.dynamics.eval().requires_grad_(False)
         b.critic.eval().requires_grad_(False)
@@ -316,7 +402,7 @@ class DmoTrainer:
                 b.task, b.version, limits, b.nominal_height, b.control_offset,
                 lift_weight=b.lift_weight, progress_weight=b.progress_weight,
                 yaw_weight=b.yaw_weight, effort_gain=b.effort_gain,
-                effort_limit=b.effort_limit,
+                effort_limit=b.effort_limit, dt=b.dynamics.dt, action_limit=b.dynamics.action_limit,
             )
             differentiable_reward = real_reward.detach() + surrogate - surrogate.detach()
             actor_return = actor_return + (b.gamma ** t) * mask * differentiable_reward
@@ -350,6 +436,34 @@ class DmoTrainer:
         if not bool(torch.isfinite(actor_loss) & torch.isfinite(grad)):
             raise FloatingPointError("DMO gradient is non-finite")
         b.actor_optimizer.step()
+        verification = dict(physical_update_verified=False, physical_update_accepted=None,
+                            policy_verification_interactions=0)
+        if probe:
+            probe_start = time.monotonic()
+            candidate = self._vector_probe(initial_state.detach(), initial_obs.detach(), warmstart, steps)
+            delta = candidate.returns - before.returns
+            if self.probe_protocol == "nominal_progress":
+                accepted = (math.isfinite(candidate.distance) and candidate.distance > before.distance
+                            and not bool(candidate.forbidden.any() | candidate.falls.any()))
+            else:
+                accepted = bool(torch.isfinite(delta).all() & (delta.mean() >= 0)
+                                & (candidate.forbidden.sum() <= before.forbidden.sum())
+                                & (candidate.falls.sum() <= before.falls.sum()))
+            if not accepted:
+                b.actor.load_state_dict(prior_actor)
+                b.actor_optimizer.load_state_dict(prior_optimizer)
+            if self.probe_protocol != "replay_short":
+                self._nominal_probe_cache = (self._nominal_probe_key(), candidate if accepted else before)
+            verification.update(physical_update_verified=True, physical_update_accepted=accepted,
+                paired_physical_return_delta_mean=float(delta.mean()),
+                paired_physical_return_delta_std=float(delta.std(unbiased=False)),
+                probe_forbidden_steps_before=int(before.forbidden.sum()),
+                probe_forbidden_steps_candidate=int(candidate.forbidden.sum()),
+                probe_forward_distance_before=before.distance,
+                probe_forward_distance_candidate=candidate.distance,
+                policy_verification_interactions=before.interactions + candidate.interactions,
+                probe_baseline_cache_hit=cache_hit,
+                policy_verification_seconds=probe_baseline_seconds + time.monotonic() - probe_start)
         b.critic.train().requires_grad_(True)
         critic_start = time.monotonic()
         states = torch.stack(states)
@@ -391,9 +505,8 @@ class DmoTrainer:
             "physical_horizon_return_mean": float(horizon_return),
             "critic_bootstrap_mean": float(bootstrap.detach().mean()),
             "physical_update_direction": 1,
-            "physical_update_accepted": None,
-            "physical_update_verified": False,
-            "actor_optimizer_step_applied": True,
+            **verification,
+            "actor_optimizer_step_applied": verification["physical_update_accepted"] is not False,
             "dmo_physical_forward_seconds": physical_forward_seconds,
             "dmo_actor_backward_seconds": actor_backward_seconds,
             "dmo_critic_seconds": critic_seconds,
@@ -460,8 +573,9 @@ class DmoTrainer:
 
     def update(self, initial_state, initial_obs, limits, probe=False, warmstart=None, steps=None):
         if self.vector is not None:
-            return self._update_vector(initial_state, initial_obs, limits, warmstart, steps)
+            return self._update_vector(initial_state, initial_obs, limits, warmstart, steps, probe)
         import copy
+
         import numpy as np
 
         b = self.bptt
@@ -505,7 +619,7 @@ class DmoTrainer:
                 b.task, b.version, limits, b.nominal_height, b.control_offset,
                 lift_weight=b.lift_weight, progress_weight=b.progress_weight,
                 yaw_weight=b.yaw_weight, effort_gain=b.effort_gain,
-                effort_limit=b.effort_limit,
+                effort_limit=b.effort_limit, dt=b.dynamics.dt, action_limit=b.dynamics.action_limit,
             )
             real_reward = torch.as_tensor(reward_physical, dtype=state.dtype, device=device)
             differentiable_reward = real_reward + surrogate_reward - surrogate_reward.detach()

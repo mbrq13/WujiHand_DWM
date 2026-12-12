@@ -23,9 +23,12 @@ def reward(
     yaw_weight=0.0,
     effort_gain=None,
     effort_limit=None,
+    dt=0.02,
+    action_limit=1.0,
 ):
     """Returns per-step reward and its named components in Torch."""
     L = layout
+    action = action.clamp(-action_limit, action_limit)
     rep = represent(next_state, L)
     if control_offset is None:
         offset_conjugate = rep.new_tensor([1.0, 0.0, 0.0, 0.0])
@@ -74,7 +77,7 @@ def reward(
     effort = -2.5e-5 * actuator_force.square().sum(-1)
     acceleration = (
         next_state[..., L.qvel][..., 6:] - state[..., L.qvel][..., 6:]
-    ) / 0.02
+    ) / dt
     joint_acceleration = -2.5e-7 * acceleration.square().sum(-1)
     palm = -next_state[..., L.palm_contact].squeeze(-1)
     other = -next_state[..., L.other_contact].squeeze(-1)
@@ -96,9 +99,10 @@ def reward(
     if task in {"standing", "recovery"}:
         if nominal_height is None:
             raise ValueError("standing and recovery rewards require settled nominal height")
-        terms["tracking"] = torch.zeros_like(tracking)
+        if task == "standing":
+            terms["tracking"] = torch.zeros_like(tracking)
+            terms["yaw"] = torch.zeros_like(yaw)
         terms["progress"] = torch.zeros_like(progress)
-        terms["yaw"] = torch.zeros_like(yaw)
         height_weight = 10 if task == "standing" else 5
         terms["height"] = (
             -height_weight * (next_state[..., L.qpos][..., 2] - nominal_height).square()
@@ -114,14 +118,14 @@ def reward(
         terms["lift"] = lift_weight * 0.015 * (
             swing_gate * next_state[..., L.had_contact] * u.square() * (3 - 2 * u)
         ).sum(-1)
-        tip_v = (tip - prev_tip) / 0.02
+        tip_v = (tip - prev_tip) / dt
         direction = (tip_v[..., :2] * command[..., None, :2]).sum(-1) / speed[..., None].clamp(
             min=1e-6
         )
         terms["direction"] = -0.5 * (swing_gate * torch.relu(-direction)).sum(-1)
         terms["vertical_velocity"] = -2 * velocity_v[..., 2].square()
         terms["roll_pitch_rate"] = -0.05 * angular_v[..., :2].square().sum(-1)
-    return 0.02 * sum(terms.values()), terms
+    return dt * sum(terms.values()), terms
 
 
 def termination_probability(state, layout: StateLayout, control_offset=None):

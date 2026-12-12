@@ -1,4 +1,5 @@
 outputs/
+third_party/
 output/
 .venv/
 .env

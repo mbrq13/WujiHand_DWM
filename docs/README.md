@@ -1,5 +1,8 @@
 # Documentation
 
+The [2026-12-12 research audit](RESEARCH_AUDIT_20261212.md) records the latest
+physical diagnostics, motor exploration, persistent datasets and H100 experiments.
+
 The [project README](../README.md) is the public overview. These notes contain the implementation and reproduction details.
 
 | Topic | Document |

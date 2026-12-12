@@ -8,3 +8,11 @@
 | [wuji-technology/wuji_hand_description](https://github.com/wuji-technology/wuji_hand_description) | `63d2785932eb5b91523e44222f5d0bcffbce1e74` (submodule) | First-generation right-hand geometry, meshes, mass, joints and actuators | MIT |
 
 The copied replay buffer retains its original source-level structure. The adapted modules remove motion-reference dependencies and add the WUJI controller, reward state, and learned contact outputs. Downloaded sources and generated MJCF remain under ignored `outputs/`; no upstream source is edited.
+
+The 2026-12-12 audit also pins study-only official TGI (MIT), DMO and SHAC/AHAC
+(NVIDIA Source Code License for DiffRL, non-commercial), and PWM (MIT) sources in
+`dependencies.lock.json`. `--research` downloads them into ignored `third_party/`,
+retaining their license files. These sources are not installed in the GPU runtime.
+No NVIDIA-licensed implementation was copied into the MIT core. Motor exploration,
+persistence, physical audits and policy-update verification are original code;
+research connections are documented in `docs/RESEARCH_AUDIT_20261212.md`.

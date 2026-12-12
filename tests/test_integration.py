@@ -1,10 +1,12 @@
 import json
+from pathlib import Path
 
+import pytest
 import yaml
 import torch
 
 from wuji_dwm.cli import load_actor, load_exported
-from wuji_dwm.runner import train
+from wuji_dwm.runner import load_config, train
 
 
 def test_short_online_dwm_and_resume(tmp_path):
@@ -47,3 +49,30 @@ def test_short_ppo(tmp_path):
     run = train(str(p), seed=8, result_root=tmp_path)
     assert (run / "checkpoint.pt").exists()
     assert "ppo_loss" in (run / "metrics.jsonl").read_text()
+
+
+def test_resume_extends_only_operational_budgets(tmp_path):
+    from wuji_dwm.runner import resume_config_compatible
+    c = yaml.safe_load(open("configs/experiments/smoke.yaml"))
+    c.update(max_physical_steps=8, evaluation_interval=100)
+    path = tmp_path / "extend.yaml"
+    path.write_text(yaml.safe_dump(c))
+    run = train(str(path), seed=11, result_root=tmp_path)
+    c["max_physical_steps"] = 16
+    path.write_text(yaml.safe_dump(c))
+    assert train(str(path), seed=11, resume=run.name, result_root=tmp_path) == run
+    ck = torch.load(run / "checkpoint.pt", weights_only=False)
+    assert ck["physical_steps"] == 16
+    assert ck["execution_metadata"]["resume_budget_changes"]["max_physical_steps"] == {
+        "previous": 8, "current": 16,
+    }
+    assert not resume_config_compatible(c, {**c, "num_envs": 3})
+
+
+def test_absolute_config_path_is_preserved(tmp_path):
+    config = tmp_path / "experiment.yaml"
+    with pytest.raises(FileNotFoundError) as error:
+        load_config(str(config))
+    assert Path(error.value.filename) == config
+    config.write_text("method: dmo\n")
+    assert load_config(str(config)) == {"method": "dmo"}

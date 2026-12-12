@@ -1,0 +1,25 @@
+method: wm
+num_envs: 2048
+sim_backend: mjlab_warp
+sim_device: cuda:0
+learner_device: cuda:0
+env:
+  task: forward
+  reward: v2
+  command: [0.05, 0.0, 0.0]
+  episode_seconds: 20.0
+  domain_randomization: false
+  progress_weight: 1.0
+model_hidden: [512, 512, 256]
+actor_hidden: [512, 256, 128]
+critic_hidden: [256, 128, 64]
+wm_geometry_features: true
+pretrained_world_model: /results/artifacts/manual_wm_pretrain/checkpoint.pt
+benchmark_num_envs: [2048, 4096, 8192, 16384]
+benchmark_control_steps: 32
+benchmark_replay_capacity: 128
+wm_horizon: 4
+wm_batch_size: 1024
+actor_batch_size: 512
+horizon: 16
+max_runtime_seconds: 7200

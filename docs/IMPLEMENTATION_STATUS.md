@@ -1,5 +1,10 @@
 # Implementation status
 
+See the [2026-12-12 physical audit](RESEARCH_AUDIT_20261212.md) for later motor
+exploration datasets, exact controller snapshots, private Hub archive, multistep
+finetuning, H100 benchmarks and the stale Warp contact correction. Valid locomotion
+remains unproved. The original table below describes the earlier implementation.
+
 | Area | Implemented | Tested locally | Research validated |
 |---|---:|---:|---:|
 | Pinned source downloads and lock | Yes | Partly | No |

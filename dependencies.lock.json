@@ -1,9 +1,62 @@
 {
   "repositories": {
-    "supermimic": {"url": "https://github.com/HybridRobotics/supermimic.git", "commit": "5fb92297ab4fe3d86629d9f0c635334791bb0d5f", "license": "Apache-2.0"},
-    "mjlab_research": {"url": "https://github.com/HybridRobotics/mjlab_research.git", "commit": "379c55e88b1dec73f93943e524a879b2ebbf45c5", "license": "Apache-2.0"},
-    "mujoco-sim": {"url": "https://github.com/wuji-technology/mujoco-sim.git", "commit": "394d0017c415557c855e555ed279a8cc8ee2e3c1", "license": "MIT", "submodules": {"wuji_hand_description": "63d2785932eb5b91523e44222f5d0bcffbce1e74"}},
-    "wuji-hand-description": {"url": "https://github.com/wuji-technology/wuji-hand-description.git", "commit": "bbc2f64eec834aae616eacc2db1f69016f860c2d", "license": "MIT"},
-    "wuji-description": {"url": "https://github.com/wuji-technology/wuji-description.git", "commit": "4feaeb69bac8e06325b090abfbb3d784a5a9194a", "license": "MIT"}
+    "supermimic": {
+      "url": "https://github.com/HybridRobotics/supermimic.git",
+      "commit": "5fb92297ab4fe3d86629d9f0c635334791bb0d5f",
+      "license": "Apache-2.0"
+    },
+    "mjlab_research": {
+      "url": "https://github.com/HybridRobotics/mjlab_research.git",
+      "commit": "379c55e88b1dec73f93943e524a879b2ebbf45c5",
+      "license": "Apache-2.0"
+    },
+    "mujoco-sim": {
+      "url": "https://github.com/wuji-technology/mujoco-sim.git",
+      "commit": "394d0017c415557c855e555ed279a8cc8ee2e3c1",
+      "license": "MIT",
+      "submodules": {
+        "wuji_hand_description": "63d2785932eb5b91523e44222f5d0bcffbce1e74"
+      }
+    },
+    "wuji-hand-description": {
+      "url": "https://github.com/wuji-technology/wuji-hand-description.git",
+      "commit": "bbc2f64eec834aae616eacc2db1f69016f860c2d",
+      "license": "MIT"
+    },
+    "wuji-description": {
+      "url": "https://github.com/wuji-technology/wuji-description.git",
+      "commit": "4feaeb69bac8e06325b090abfbb3d784a5a9194a",
+      "license": "MIT"
+    },
+    "terrain-grounded-imagination": {
+      "url": "https://github.com/leggedrobotics/terrain-grounded-imagination.git",
+      "commit": "7dc5dbe007f109e70dd404fcd83120882ac3813d",
+      "license": "MIT",
+      "research_only": true
+    },
+    "dmo": {
+      "url": "https://github.com/machines-in-motion/DMO_code.git",
+      "commit": "f60a9ddb8f0a840b2e00602cd51e627fba394b78",
+      "license": "NVIDIA Source Code License for DiffRL (non-commercial)",
+      "research_only": true
+    },
+    "diffrl": {
+      "url": "https://github.com/NVlabs/DiffRL.git",
+      "commit": "a4c0dd1696d3c3b885ce85a3cb64370b580cb913",
+      "license": "NVIDIA Source Code License for DiffRL (non-commercial)",
+      "research_only": true
+    },
+    "pwm": {
+      "url": "https://github.com/imgeorgiev/PWM.git",
+      "commit": "9816252019ad8ca9a4393bceacf8a4dde711a749",
+      "license": "MIT",
+      "research_only": true
+    },
+    "ahac": {
+      "url": "https://github.com/imgeorgiev/DiffRL.git",
+      "commit": "bb59db5cf65e63740787bf22f91bae3103b30d19",
+      "license": "NVIDIA Source Code License for DiffRL (non-commercial)",
+      "research_only": true
+    }
   }
 }

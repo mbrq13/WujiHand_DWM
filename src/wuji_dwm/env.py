@@ -36,6 +36,14 @@ class EnvConfig:
     friction_range: tuple[float, float] = (0.3, 1.3)
     gain_range: tuple[float, float] = (0.78, 1.22)
 
+    def __post_init__(self):
+        if self.physics_dt <= 0 or self.control_dt <= 0 or self.episode_seconds <= 0:
+            raise ValueError("physical time intervals must be positive")
+        if not math.isclose(self.control_dt / self.physics_dt, round(self.control_dt / self.physics_dt)):
+            raise ValueError("control_dt must be a multiple of physics_dt")
+        if self.delay_steps < 0 or self.history < 1 or self.action_scale <= 0 or self.action_limit <= 0:
+            raise ValueError("invalid controller memory or action bounds")
+
 
 def quat_rotate_inverse(q: np.ndarray, v: np.ndarray) -> np.ndarray:
     out = np.empty(3)
@@ -433,6 +441,7 @@ class WujiEnv:
 
 class CpuVectorEnv:
     def __init__(self, n: int, cfg: EnvConfig, seed: int = 0):
+        self.cfg = cfg
         self.envs = [WujiEnv(cfg, seed + i) for i in range(n)]
         self.n = n
         self.obs_dim = self.envs[0].obs_dim

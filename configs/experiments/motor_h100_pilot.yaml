@@ -1,0 +1,18 @@
+method: collect_motor
+num_envs: 100
+sim_backend: mjlab_warp
+sim_device: cuda:0
+env:
+  task: forward
+  reward: v2
+  command: [0.05, 0.0, 0.0]
+  episode_seconds: 20.0
+  domain_randomization: false
+  progress_weight: 1.0
+motor_steps_per_env: 128
+motor_amplitude_range: [0.015, 0.12]
+experience_chunk_steps: 32
+experience_checkpoint_steps: 128
+experience_output: /results/experience/motor_pilot_v2
+historical_experience: /results/experience/motor_pilot_v2
+max_runtime_seconds: 7200
