@@ -94,8 +94,11 @@ def render_video(actor, cfg, output, frames=1000, stride=2, seed=1000):
 
 
 def main():
+    from .campaign_cli import add_commands, run_command
+
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="command", required=True)
+    add_commands(sub.add_parser("campaign", help="operate the existing Modal H100 deployment"))
     t = sub.add_parser("train")
     t.add_argument("--config", default="smoke")
     t.add_argument("--seed", type=int, default=42)
@@ -162,7 +165,9 @@ def main():
     offline.add_argument("--updates", type=int, default=300)
     offline.add_argument("--horizon", type=int, default=4)
     a = p.parse_args()
-    if a.command == "train":
+    if a.command == "campaign":
+        run_command(a)
+    elif a.command == "train":
         train(a.config, a.seed, a.resume, a.result_root)
     elif a.command == "collect-motor":
         from .research import collect_motor, coverage, verify_restoration

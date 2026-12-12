@@ -155,17 +155,20 @@ class WorldModelTrainer:
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         grad = nn.utils.clip_grad_norm_(self.dynamics.parameters(), self.grad_clip)
-        if not torch.isfinite(loss):
-            raise FloatingPointError("world model loss became non-finite")
-        self.optimizer.step()
-        stats = dict(world_model_loss=float(loss.detach()), model_grad_norm=float(grad))
+        keys = ["world_model_loss", "model_grad_norm"]
+        metrics = [loss.detach(), grad]
         if jacobian_loss is not None:
-            stats["jacobian_loss"] = float(jacobian_loss.detach())
+            keys.append("jacobian_loss")
+            metrics.append(jacobian_loss.detach())
         for name, values in raw_components.items():
             mean = torch.stack(values).mean()
-            stats[f"wm_raw_{name}"] = float(mean)
-            stats[f"wm_normalized_{name}"] = float(mean / WM_LOSS_SCALES[name] ** 2)
-        return stats
+            keys.extend((f"wm_raw_{name}", f"wm_normalized_{name}"))
+            metrics.extend((mean, mean / WM_LOSS_SCALES[name] ** 2))
+        values = torch.stack(metrics).cpu().tolist()
+        if not all(math.isfinite(value) for value in values[:2]):
+            raise FloatingPointError("world model loss or gradient became non-finite")
+        self.optimizer.step()
+        return dict(zip(keys, values))
 
 
 class BpttTrainer:
@@ -285,15 +288,22 @@ class DmoTrainer:
     """Physical MuJoCo forward, learned dynamics and reward backward."""
 
     def __init__(self, bptt: BpttTrainer, env_config, batch_size=8, backend="cpu", sim_device="cpu",
-                 probe_protocol="replay_short"):
+                 probe_protocol="replay_short", probe_scales=(0., .25, .5, 1.), probe_graph=False,
+                 probe_steps=None, probe_anchors=(), probe_combined=False):
         from .env import WujiEnv
 
         self.bptt = bptt
-        if probe_protocol not in {"replay_short", "nominal_episode", "nominal_progress"}:
+        if probe_protocol not in {"replay_short", "nominal_episode", "nominal_progress", "warp_progress"}:
             raise ValueError("unknown physical policy verification protocol")
+        if probe_protocol == "warp_progress" and backend != "mjlab_warp":
+            raise ValueError("warp_progress requires MuJoCo Warp")
         self.probe_protocol, self.env_config = probe_protocol, env_config
         self._nominal_probe_cache = None
-        if probe_protocol != "replay_short":
+        self.progress_probe = None
+        self.probe_scales, self.probe_graph = probe_scales, probe_graph
+        self.probe_steps, self.probe_anchors = probe_steps, probe_anchors
+        self.probe_combined = probe_combined
+        if probe_protocol in {"nominal_episode", "nominal_progress"}:
             torch.set_num_threads(2)
         self.vector = None
         if backend == "mjlab_warp":
@@ -368,11 +378,14 @@ class DmoTrainer:
         if initial_state.device != env.device:
             raise ValueError("DMO learner and physical vector must share a device")
         state, obs = initial_state.detach(), initial_obs.detach()
+        warp_probe = probe and self.probe_protocol == "warp_progress"
         if probe:
             import copy
-            probe_start = time.monotonic()
+
             prior_actor = copy.deepcopy(b.actor.state_dict())
             prior_optimizer = copy.deepcopy(b.actor_optimizer.state_dict())
+        if probe and not warp_probe:
+            probe_start = time.monotonic()
             cache_key = self._nominal_probe_key() if self.probe_protocol != "replay_short" else None
             cache_hit = cache_key is not None and self._nominal_probe_cache is not None and self._nominal_probe_cache[0] == cache_key
             if cache_hit:
@@ -438,7 +451,47 @@ class DmoTrainer:
         b.actor_optimizer.step()
         verification = dict(physical_update_verified=False, physical_update_accepted=None,
                             policy_verification_interactions=0)
-        if probe:
+        if warp_probe:
+            from .warp_probe import WarpProgressProbe
+
+            if self.progress_probe is None:
+                self.progress_probe = WarpProgressProbe(
+                    b.actor, self.env_config, env.device, self.probe_scales, self.probe_graph,
+                    self.probe_steps, self.probe_anchors, self.probe_combined,
+                )
+            probe_start = time.monotonic()
+            proposed = b.actor.state_dict()
+            comparisons = self.progress_probe.compare(prior_actor, proposed)
+            baseline = comparisons[0]
+            valid = [trial for trial in comparisons if math.isfinite(trial["distance_m"])
+                     and not trial["fell"] and not trial["forbidden_steps"]]
+            best = max(valid, key=lambda trial: trial["distance_m"], default=baseline)
+            accepted = best["scale"] > 0 and (
+                baseline["fell"] or baseline["forbidden_steps"]
+                or not math.isfinite(baseline["distance_m"])
+                or best["distance_m"] > baseline["distance_m"] + max(2e-5, 2e-7 * self.progress_probe.steps)
+            )
+            if not accepted:
+                b.actor.load_state_dict(prior_actor)
+                b.actor_optimizer.load_state_dict(prior_optimizer)
+            elif best["scale"] < 1.0:
+                with torch.no_grad():
+                    for name, param in b.actor.named_parameters():
+                        param.copy_(torch.lerp(prior_actor[name], param, best["scale"]))
+            verification.update(
+                physical_update_verified=True, physical_update_accepted=accepted,
+                probe_forward_distance_before=baseline["distance_m"],
+                probe_forward_distance_candidate=best["distance_m"],
+                probe_forbidden_steps_before=baseline["forbidden_steps"],
+                probe_forbidden_steps_candidate=best["forbidden_steps"],
+                probe_candidates=comparisons,
+                probe_selected_scale=best["scale"] if accepted else 0.,
+                probe_horizon_control_steps=self.progress_probe.steps,
+                probe_anchors=self.progress_probe.anchor_count,
+                policy_verification_interactions=self.progress_probe.steps * len(comparisons) * self.progress_probe.anchor_count,
+                policy_verification_seconds=time.monotonic() - probe_start,
+            )
+        elif probe:
             probe_start = time.monotonic()
             candidate = self._vector_probe(initial_state.detach(), initial_obs.detach(), warmstart, steps)
             delta = candidate.returns - before.returns

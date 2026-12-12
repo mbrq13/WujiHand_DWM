@@ -1,0 +1,252 @@
+"""Operator commands for the existing H100 deployment."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+from uuid import uuid4
+
+from .campaign import APP, TERMINAL, VOLUME, campaign_path, validate_request
+
+
+def read_remote(volume, path, default=None):
+    try:
+        return json.loads(b"".join(volume.read_file(path)))
+    except FileNotFoundError:
+        return default
+
+
+def write_remote(volume, files, *, force=False):
+    with volume.batch_upload(force=force) as upload:
+        for path, value in files.items():
+            upload.put_file(io.BytesIO(json.dumps(value, allow_nan=False).encode()), path)
+
+
+def inspect_campaign(volume, path):
+    request = read_remote(volume, path + "/request.json")
+    if request is None:
+        raise ValueError(f"campaign does not exist: {path.split('/')[-1]}")
+    status = read_remote(volume, path + "/status.json", {})
+    if status.get("epoch") != request["epoch"]:
+        status = {"state": "queued", "epoch": request["epoch"]}
+    if status.get("next_call_id") and status["state"] == "continuing":
+        status["call_id"] = status["next_call_id"]
+    handle = read_remote(volume, path + "/submission-" + request["epoch"] + ".json", {})
+    if handle and (not status.get("call_id") or handle.get("submitted_at", 0) > status.get("updated_at", 0)):
+        status["call_id"] = handle["call_id"]
+        status["state"] = "queued"
+    status["checkpoint"] = read_remote(volume, path + "/run/checkpoint_meta.json")
+    audit = read_remote(volume, path + "/run/cpu_audit_state.json")
+    if audit is not None:
+        status["cpu_audit"] = audit
+    if read_remote(volume, path + "/stop-" + request["epoch"] + ".json") is not None:
+        status["stop_requested"] = True
+    return request, status
+
+
+def remote_state(modal, status):
+    if status["state"] in TERMINAL or not status.get("call_id"):
+        return status
+    try:
+        result = modal.FunctionCall.from_id(status["call_id"]).get(timeout=0)
+    except (TimeoutError, modal.exception.TimeoutError):
+        return status
+    except (
+        modal.exception.AuthError,
+        modal.exception.ConnectionError,
+        modal.exception.InternalError,
+        modal.exception.ServiceError,
+    ):
+        # A transport failure does not establish that the remote work stopped.
+        raise
+    except Exception as error:
+        status.update(state="failed", error_type=type(error).__name__, error=str(error))
+    else:
+        if isinstance(result, dict) and result.get("state") in TERMINAL:
+            status.update(result)
+    return status
+
+
+def submit(modal, volume, path, args, *, prior=None):
+    epoch = uuid4().hex
+    request = dict(
+        epoch=epoch,
+        config=prior["config"] if prior else args.config,
+        seed=prior["seed"] if prior else args.seed,
+        duration_seconds=args.hours * 3600,
+        segment_seconds=args.segment_minutes * 60,
+        checkpoint_seconds=args.checkpoint_minutes * 60,
+    )
+    validate_request(request)
+    write_remote(volume, {path + "/request.json": request}, force=prior is not None)
+    submitted_at = time.time()
+    call = modal.Function.from_name(APP, "train").spawn(campaign=args.name, epoch=epoch)
+    write_remote(volume, {path + f"/submission-{epoch}.json": {
+        "call_id": call.object_id, "submitted_at": submitted_at,
+    }})
+    return dict(campaign=args.name, epoch=epoch, call_id=call.object_id, state="queued")
+
+
+def archive_experience(volume, name, destination, repo):
+    from .experience import sha256
+
+    prefix = f"experience/{campaign_path(name).split('/')[-1]}"
+    manifest = read_remote(volume, prefix + "/manifest.json")
+    if not manifest:
+        raise ValueError("experience manifest is missing")
+    restored = read_remote(volume, prefix + "/restoration_report.json", {})
+    if not restored.get("passed"):
+        raise ValueError("the Modal restoration check must pass before publishing")
+    destination.mkdir(parents=True, exist_ok=True)
+    files = {item["file"]: item["sha256"] for item in manifest["blocks"]}
+    files.update(
+        dict.fromkeys(
+            (
+                "manifest.json",
+                "README.md",
+                "collection_report.json",
+                "coverage_report.json",
+                "restoration_report.json",
+            )
+        )
+    )
+    for name, expected_hash in files.items():
+        if Path(name).name != name:
+            raise ValueError("invalid experience manifest filename")
+        target = destination / name
+        if expected_hash and target.exists() and sha256(target) == expected_hash:
+            continue
+        pending = target.with_suffix(".download")
+        with pending.open("wb") as output:
+            for piece in volume.read_file(prefix + "/" + name):
+                output.write(piece)
+        if expected_hash and sha256(pending) != expected_hash:
+            raise ValueError(f"download checksum mismatch for {name}")
+        pending.replace(target)
+    uploader = Path(__file__).resolve().parents[2] / "scripts/sync_experience_hf.py"
+    command = [sys.executable, str(uploader), str(destination)]
+    if repo:
+        command.extend(("--repo-id", repo))
+    subprocess.run(command, check=True)
+    record = json.loads((destination / "hf_upload_record.json").read_text())
+    write_remote(volume, {prefix + "/hf_upload_record.json": record}, force=True)
+    return record
+
+
+def add_commands(parser):
+    sub = parser.add_subparsers(dest="operation", required=True)
+    for operation in ("start", "resume", "recover", "status", "stop", "evaluate", "collect", "publish"):
+        command = sub.add_parser(operation)
+        command.add_argument("name")
+        if operation in {"start", "resume"}:
+            command.add_argument(
+                "--hours", type=float, required=True, help="additional training hours"
+            )
+            command.add_argument("--segment-minutes", type=float, default=360)
+            command.add_argument("--checkpoint-minutes", type=float, default=10)
+        if operation == "start":
+            command.add_argument("--config", default="h100_campaign")
+            command.add_argument("--seed", type=int, default=43)
+        if operation == "status":
+            command.add_argument("--watch", action="store_true")
+        if operation == "evaluate":
+            command.add_argument("--checkpoint", choices=("best", "final"), default="best")
+        if operation == "collect":
+            command.add_argument("--config", default="motor_h100_pilot")
+            command.add_argument("--seed", type=int, default=24000)
+            command.add_argument("--envs", type=int)
+            command.add_argument("--steps", type=int)
+        if operation == "publish":
+            command.add_argument("--output", type=Path, required=True)
+            command.add_argument("--repo")
+
+
+def run_command(args):
+    import modal
+
+    volume = modal.Volume.from_name(VOLUME, create_if_missing=False)
+    path = campaign_path(args.name)
+    operation = args.operation
+    if operation == "start":
+        result = submit(modal, volume, path, args)
+    elif operation == "collect":
+        from .runner import load_config
+
+        config = load_config(args.config)
+        if config["method"] != "collect_motor":
+            raise ValueError("collection requires a collect_motor config")
+        for override, key in ((args.envs, "num_envs"), (args.steps, "motor_steps_per_env")):
+            if override is not None:
+                if override <= 0:
+                    raise ValueError(f"{key} must be positive")
+                config[key] = override
+        config["experience_output"] = f"/results/experience/{args.name}"
+        config["collection_seed"] = args.seed
+        config_file = f"experiments/collect-{args.name}.json"
+        old = read_remote(volume, config_file)
+        if old is None:
+            write_remote(volume, {config_file: config})
+        elif old != config:
+            raise ValueError("this experience name already uses different settings")
+        call = modal.Function.from_name(APP, "train").spawn(
+            config=f"/results/{config_file}", seed=args.seed
+        )
+        print(
+            json.dumps({"call_id": call.object_id, "path": config["experience_output"]}), flush=True
+        )
+        result = call.get()
+    elif operation == "publish":
+        result = archive_experience(volume, args.name, args.output, args.repo)
+    else:
+        request, status = inspect_campaign(volume, path)
+        if operation == "stop":
+            write_remote(
+                volume,
+                {path + f"/stop-{request['epoch']}.json": {"requested_at": time.time()}},
+                force=True,
+            )
+            result = {"state": "stop_requested", "call_id": status.get("call_id")}
+        elif operation == "resume":
+            status = remote_state(modal, status)
+            if status["state"] not in TERMINAL | {"failed"}:
+                raise ValueError(
+                    f"campaign is still {status['state']}; wait for its checkpoint and stop acknowledgement"
+                )
+            result = submit(modal, volume, path, args, prior=request)
+        elif operation == "recover":
+            status = remote_state(modal, status)
+            if status.get("call_id") and status["state"] != "failed":
+                raise ValueError(f"campaign is {status['state']}; recovery requires a failed call")
+            if status["state"] in TERMINAL:
+                raise ValueError(f"campaign is {status['state']}; use resume to add training hours")
+            ordinal = status.get("ordinal", 0) + int(bool(status.get("next_call_id")))
+            epoch = request["epoch"]
+            submitted_at = time.time()
+            call = modal.Function.from_name(APP, "train").spawn(
+                campaign=args.name, epoch=epoch, ordinal=ordinal
+            )
+            write_remote(volume, {path + f"/submission-{epoch}.json": {
+                "call_id": call.object_id, "submitted_at": submitted_at,
+            }}, force=True)
+            result = {"state": "queued", "call_id": call.object_id, "epoch": epoch, "ordinal": ordinal}
+        elif operation == "evaluate":
+            checkpoint = args.checkpoint + "_checkpoint.pt"
+            if args.checkpoint == "best" and status.get("cpu_audit", {}).get("approved"):
+                checkpoint = "cpu_best_checkpoint.pt"
+            result = modal.Function.from_name(APP, "check").remote(
+                evaluation_run=path + "/run", checkpoint=checkpoint
+            )
+        else:
+            while args.watch:
+                status = remote_state(modal, status)
+                print(json.dumps(status), flush=True)
+                if status["state"] in TERMINAL | {"failed"}:
+                    return
+                time.sleep(10)
+                _, status = inspect_campaign(volume, path)
+            result = remote_state(modal, status)
+    print(json.dumps(result, indent=2), flush=True)

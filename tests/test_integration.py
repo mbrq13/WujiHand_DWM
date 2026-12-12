@@ -76,3 +76,20 @@ def test_absolute_config_path_is_preserved(tmp_path):
     assert Path(error.value.filename) == config
     config.write_text("method: dmo\n")
     assert load_config(str(config)) == {"method": "dmo"}
+
+
+def test_managed_resume_releases_the_checkpoint_mapping(tmp_path):
+    cfg = load_config("smoke")
+    cfg.update(max_physical_steps=16, evaluation_interval=100)
+    run = train(cfg, seed=11, result_root=tmp_path, run_name="managed", training_deadline=60)
+    checkpoint = run / "checkpoint.pt"
+
+    def should_stop():
+        maps = Path("/proc/self/maps")
+        if maps.exists():
+            assert str(checkpoint) not in maps.read_text()
+        return True
+
+    train(cfg, seed=11, result_root=tmp_path, resume="managed", training_deadline=60,
+          stop_requested=should_stop)
+    assert json.loads((run / "segment.json").read_text())["reason"] == "stop_requested"

@@ -193,6 +193,7 @@ class Dynamics(nn.Module):
         self.filter_hz, self.substep_coeff = filter_hz, substep_coeff
         self.reward_version = reward_version
         self.geometry_features = geometry_features
+        self.mlp_bf16 = False
         self.action_limit = action_limit
         self.register_buffer(
             "control_offset",
@@ -223,12 +224,12 @@ class Dynamics(nn.Module):
             persistent=False,
         )
 
-    def features(self, state):
+    def features(self, state, rep=None):
         L = self.layout
         # The neural dynamics sees only physical quantities. Target, delay,
         # filtered control, command and reward history are handled analytically.
         features = [
-            represent(state, L),
+            represent(state, L) if rep is None else rep,
             state[..., L.tip],
             state[..., L.contact.start : L.other_contact.stop],
             state[..., L.physical_params],
@@ -269,9 +270,13 @@ class Dynamics(nn.Module):
         action, target, new_delay, filtered = self._controller_step(state, action, limits)
         effective_error = filtered - qpos[..., 7:]
         x = torch.cat(
-            [self.state_norm(self.features(state)), self.action_norm(effective_error)], -1
+            [self.state_norm(self.features(state, rep)), self.action_norm(effective_error)], -1
         )
-        pred = self.net(x)
+        if self.mlp_bf16:
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                pred = self.net(x).float()
+        else:
+            pred = self.net(x)
         delta_velocity = pred[..., : 6 + L.joints] * self.velocity_scale
         dv, dw = delta_velocity[..., :3], delta_velocity[..., 3:6]
         dj = delta_velocity[..., 6:]

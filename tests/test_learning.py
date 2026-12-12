@@ -406,6 +406,34 @@ def test_forbidden_contact_reward_has_actor_gradient():
     assert gradient[..., layout.other_contact].item() < 0
 
 
+def test_replay_migration_preserves_newest_windows_and_excludes_empty_lanes():
+    from tensordict import TensorDict
+
+    from wuji_dwm.replay_buffer import FieldSpec, ReplayBuffer
+
+    schema = {name: FieldSpec(dtype=dtype) for name, dtype in (
+        ("value", torch.int64), ("terminated", torch.bool), ("truncated", torch.bool)
+    )}
+    old = ReplayBuffer(schema, buffer_size=4, num_envs=2)
+    for i in range(6):
+        old.insert(TensorDict(dict(value=torch.tensor([i, 10 + i]),
+                                   terminated=torch.zeros(2, dtype=torch.bool),
+                                   truncated=torch.zeros(2, dtype=torch.bool)), batch_size=[2]))
+    new = ReplayBuffer(schema, buffer_size=3, num_envs=4)
+    new.restore(old._storage, old.num_transitions, old._step, migrate=True)
+    assert new._storage["value"][:2].tolist() == [[3, 4, 5], [13, 14, 15]]
+    first = new.sample(3, 32)["value"]
+    assert (first[:, 0] > 0).all()
+    assert (first[:, 1:] - first[:, :-1] == 1).all()
+    new.insert(TensorDict(dict(value=torch.tensor([6, 16, 20, 30]),
+                               terminated=torch.zeros(4, dtype=torch.bool),
+                               truncated=torch.zeros(4, dtype=torch.bool)), batch_size=[4]))
+    window, padded = new.sample_causal(3, 256)
+    cold = window["value"][:, -1] >= 20
+    assert cold.any()
+    assert padded[cold].all(dim=0).tolist() == [True, True, False]
+
+
 def test_replay_does_not_cross_episode_boundary():
     schema = {
         "state": FieldSpec(1),

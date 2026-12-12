@@ -1,5 +1,54 @@
 # H100 DMO
 
+## Campaign commands
+
+From the repository root, `start` submits the H100 job and returns its Modal
+call ID. The shell may exit while the campaign continues. Use `--hours` to set
+the training-time budget. Each GPU invocation trains for up to six hours and
+passes its committed checkpoint to the next invocation. Container startup and
+final checkpoint I/O can add to billed wall time.
+
+```bash
+uv run --frozen --extra cloud wuji-dwm campaign start wuji-forward --hours 4
+uv run --frozen --extra cloud wuji-dwm campaign status wuji-forward --watch
+uv run --frozen --extra cloud wuji-dwm campaign stop wuji-forward
+uv run --frozen --extra cloud wuji-dwm campaign resume wuji-forward --hours 8
+uv run --frozen --extra cloud wuji-dwm campaign evaluate wuji-forward --checkpoint best
+```
+
+`stop` is cooperative. Wait for `stopped` before resuming. `resume` adds hours
+to the committed elapsed time. `recover` retries a failed invocation within its
+original budget. The checkpoint contains the actor, critic, world model,
+optimizers, normalization statistics, random number generators, replay, and
+simulator and controller state. `--checkpoint-minutes` sets the save cadence.
+Use `--segment-minutes` to exercise recovery with a short test.
+
+The campaign writes to `campaigns/NAME/run` in `dwm-emb1-evaluation`. Status
+includes the checkpoint counters and the independent CPU audit. The default
+best-policy evaluation prefers the checkpoint approved in MuJoCo CPU when one
+is available. Use `--checkpoint final` to audit the last saved actor explicitly.
+Run the scaling matrix through the existing `preflight` function.
+
+```bash
+uv run --frozen --extra cloud python -c 'import modal; f = modal.Function.from_name("wuji-hand-dwm", "preflight"); print(f.spawn("h100_campaign", mode="h100_scaling").object_id)'
+```
+
+`h100_scaling:envs`, `h100_scaling:actor`, `h100_scaling:wm`, and
+`h100_scaling:balance` run parts of the matrix. The report and raw iteration
+metrics go to `research/h100_scaling_*` in the same volume. The projections
+extrapolate measured update rates and omit startup, audits and checkpoint I/O.
+
+`campaign collect` generates and verifies physical experience on the same
+volume. `campaign publish` archives an experience dataset to the existing
+private Hugging Face repository, using the credentials available to the client.
+
+```bash
+uv run --frozen --extra cloud wuji-dwm campaign collect motor-batch --envs 100 --steps 128
+uv run --extra cloud --with huggingface-hub wuji-dwm campaign publish motor-batch --output outputs/experience/motor-batch
+```
+
+## Deployment and historical runs
+
 Run these commands from the repository root. The volume is the existing
 `dwm-emb1-evaluation`; the image builds tracked code and regenerates the MJCF.
 The three local artifacts are uploaded separately because `outputs/` is ignored

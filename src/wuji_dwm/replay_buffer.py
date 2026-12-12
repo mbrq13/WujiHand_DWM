@@ -36,6 +36,7 @@ class ReplayBuffer:
         self.num_envs = num_envs
         self.device = device
         self._step = 0
+        self._lane_counts = None
         self._contact_pools = {}
         self._storage = TensorDict(
             {
@@ -57,7 +58,46 @@ class ReplayBuffer:
         self._storage[:, self._step] = td
         self._step = (self._step + 1) % self.buffer_size
         self.num_transitions = min(self.buffer_size, self.num_transitions + 1)
+        if self._lane_counts is not None:
+            self._lane_counts.add_(1).clamp_(max=self.buffer_size)
+            self._lane_countdown -= 1
+            if not self._lane_countdown:
+                self._lane_counts = None
         self._contact_pools.clear()
+
+    def restore(self, storage, count, step, lane_counts=None, *, migrate=False):
+        old_envs, old_slots = storage.batch_size
+        if not migrate:
+            if old_envs != self.num_envs or old_slots > self.buffer_size:
+                raise ValueError("replay shape changed without migration")
+            for field in self._storage.keys():
+                self._storage[field][:, :old_slots].copy_(storage[field])
+            self._step, self.num_transitions = step, count
+            self._lane_counts = lane_counts.to(self.device, copy=True) if lane_counts is not None else None
+            if self._lane_counts is not None:
+                self._lane_countdown = self.buffer_size - int(self._lane_counts.min())
+            return
+        common = min(old_envs, self.num_envs)
+        keep = min(count, self.buffer_size)
+        if not keep:
+            return
+        start = (step - keep) % old_slots if count == old_slots else count - keep
+        first = min(keep, old_slots - start)
+        for field in self._storage.keys():
+            self._storage[field][:common, :first].copy_(storage[field][:common, start:start + first])
+            self._storage[field][:common, first:keep].copy_(storage[field][:common, :keep - first])
+        self._step, self.num_transitions = keep % self.buffer_size, keep
+        if common < self.num_envs or lane_counts is not None:
+            self._lane_counts = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+            self._lane_counts[:common] = keep if lane_counts is None else lane_counts[:common].clamp(max=keep)
+            self._lane_countdown = self.buffer_size - int(self._lane_counts.min())
+            if not self._lane_countdown:
+                self._lane_counts = None
+
+    def _oldest_ages(self):
+        if self._lane_counts is None:
+            return 0
+        return (self.num_transitions - self._lane_counts)[:, None]
 
     def sample_contact_stratified(self, sequence_length: int, batch_size: int, layout):
         """Draw valid windows across stable, liftoff, touchdown, forbidden, and fall events.
@@ -82,6 +122,7 @@ class ReplayBuffer:
             valid = torch.zeros((E, T), dtype=torch.bool, device=self.device)
             valid[:, : T - L + 1] = (
                 (ages[: T - L + 1] + L <= n)
+                & (ages[: T - L + 1] >= self._oldest_ages())
                 & (c[:, L - 1 : T] == c[:, : T - L + 1])
             )
             before = (self._storage["state"][:, slots, layout.contact] > 0.5) & (
@@ -92,9 +133,8 @@ class ReplayBuffer:
             )
             liftoff_step = (before & ~after).any(-1)
             touchdown_step = (~before & after).any(-1)
-            target = self._storage["next_state"][:, slots]
             forbidden_step = (
-                target[..., layout.palm_contact.start : layout.other_contact.stop] > 0.5
+                self._storage["next_state"][..., layout.palm_contact.start : layout.other_contact.stop][:, slots] > 0.5
             ).any(-1)
             def present(event):
                 window = torch.zeros_like(valid)
@@ -152,15 +192,22 @@ class ReplayBuffer:
         if n < 1:
             raise RuntimeError("sample_causal on empty buffer")
         base = self._step if n == T else 0
-        env_idx = torch.randint(E, (B,), device=dev)
-        current_age = torch.randint(n, (B,), device=dev)
+        if self._lane_counts is None:
+            env_idx = torch.randint(E, (B,), device=dev)
+            current_age = torch.randint(n, (B,), device=dev)
+            oldest = 0
+        else:
+            env_idx = torch.multinomial((self._lane_counts > 0).float(), B, replacement=True)
+            local_count = self._lane_counts[env_idx]
+            oldest = (n - local_count)[:, None]
+            current_age = oldest[:, 0] + (torch.rand(B, device=dev) * local_count).long()
         ages = current_age[:, None] + (torch.arange(L, device=dev) - (L - 1))  # (B, L), newest last
         ended = (self._storage["terminated"] | self._storage["truncated"])[
             env_idx[:, None], (base + ages.clamp(min=0)) % T
         ]
         # Reachable = contiguous in-episode suffix ending at the (always-valid) newest
         # frame; a stored done at an earlier slot ends the prior episode there.
-        valid = (ages >= 0) & ~ended.bool()
+        valid = (ages >= oldest) & ~ended.bool()
         valid[:, -1] = True
         reachable = torch.cummin(valid.flip(-1).int(), dim=-1).values.flip(-1).bool()
         first_age = torch.where(reachable, ages, current_age[:, None]).amin(dim=-1, keepdim=True)
@@ -172,16 +219,27 @@ class ReplayBuffer:
         dev, n = self.device, self.num_transitions
         if L > T:
             raise ValueError(f"sequence_length {L} exceeds buffer_size {T}")
+        if n < L:
+            raise RuntimeError(f"no valid sequences L={L} n={n}")
         # Index by age (0 = oldest filled, n-1 = newest); slot = (base + age) % T.
         # In age-space windows are linear, so wrap and warm-up collapse into one predicate.
         base = self._step if n == T else 0
+        if L == 1:
+            if self._lane_counts is None:
+                env_idx = torch.randint(E, (B,), device=dev)
+                age = torch.randint(n, (B,), device=dev)
+            else:
+                env_idx = torch.multinomial((self._lane_counts > 0).float(), B, replacement=True)
+                sizes = self._lane_counts[env_idx]
+                age = n - sizes + (torch.rand(B, device=dev) * sizes).long()
+            return self._storage[env_idx[:, None], ((base + age) % T)[:, None]]
         ages = torch.arange(T, device=dev)
         ended = (self._storage["terminated"] | self._storage["truncated"])[
             :, (base + ages) % T
         ].long()
         # Interior [a, a+L-2] is done-free iff c[a+L-1] == c[a] (c is cumsum with leading 0).
         c = torch.cat([ended.new_zeros(E, 1), ended.cumsum(1), ended.new_zeros(E, L - 1)], dim=1)
-        valid = (c[:, L - 1 : L - 1 + T] == c[:, :T]) & (ages + L - 1 < n)
+        valid = (c[:, L - 1 : L - 1 + T] == c[:, :T]) & (ages + L - 1 < n) & (ages >= self._oldest_ages())
         csum = valid.cumsum(dim=1, dtype=torch.long)
         total = csum[:, -1]
         if not (total > 0).any():

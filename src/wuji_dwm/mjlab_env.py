@@ -12,6 +12,7 @@ import math
 import mujoco
 import numpy as np
 import torch
+import warp as wp
 
 from mjlab.sim.sim import MujocoCfg, Simulation, SimulationCfg
 
@@ -23,6 +24,39 @@ def _inverse_rotate(quat: torch.Tensor, vector: torch.Tensor) -> torch.Tensor:
     imaginary = -quat[..., 1:]
     first = torch.cross(imaginary, vector, dim=-1)
     return vector + 2 * (quat[..., :1] * first + torch.cross(imaginary, first, dim=-1))
+
+
+@wp.kernel
+def _aggregate_ground_contacts(
+    nacon: wp.array(dtype=wp.int32), dim: wp.array(dtype=wp.int32),
+    dist: wp.array(dtype=wp.float32), pair: wp.array(dtype=wp.vec2i),
+    worlds: wp.array(dtype=wp.int32), address: wp.array2d(dtype=wp.int32),
+    force: wp.array2d(dtype=wp.float32), kind: wp.array(dtype=wp.int32),
+    ground: int, need_force: bool, labels: wp.array2d(dtype=wp.float32),
+    tip_force: wp.array2d(dtype=wp.float32),
+):
+    i = wp.tid()
+    if i >= nacon[0] or dim[i] <= 0 or not dist[i] <= 0.0:
+        return
+    w = worlds[i]
+    if w < 0 or w >= labels.shape[0]:
+        return
+    a, b = pair[i][0], pair[i][1]
+    if a != ground and b != ground:
+        return
+    geom = wp.where(a == ground, b, a)
+    if geom < 0 or geom >= kind.shape[0]:
+        return
+    k = kind[geom]
+    if need_force or k >= 5:
+        wp.atomic_add(labels, w, k, 1.0)
+    if need_force and k < 5 and dim[i] == 3:
+        f = float(0.0)
+        for j in range(address.shape[1]):
+            row = address[i, j]
+            if row >= 0:
+                f += force[w, wp.min(row, force.shape[1] - 1)]
+        wp.atomic_add(tip_force, w, k, wp.max(f, 0.0))
 
 
 class MjlabVectorEnv:
@@ -88,11 +122,17 @@ class MjlabVectorEnv:
             device=self.device,
         )
         self.tip_geoms = torch.as_tensor(self.reference.tip_geoms, device=self.device)
+        kind = np.full(self.model.ngeom, 6, dtype=np.int32)
+        kind[self.model.geom_bodyid == self.palm_body] = 5
+        kind[self.reference.tip_geoms] = np.arange(5)
+        self._contact_kind = wp.array(kind, device=self.sim.wp_device)
+        self._down = torch.tensor([0., 0., -1.], device=self.device).expand(self.n, -1)
         self.nominal_tips = torch.as_tensor(
             self.reference.nominal_tips, dtype=torch.float32, device=self.device
         )
         self.obs_dim = self.reference.obs_dim
         self.state_dim = self.reference.state_dim
+        self._control_graph = None
         self.reset()
 
     def _sync(self) -> None:
@@ -157,42 +197,24 @@ class MjlabVectorEnv:
             self._control_quat()[:, None].expand(-1, 5, -1), tip_pos - palm_pos[:, None]
         )
 
-    def _contact_details(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        contacts = self.sim.data.contact
-        pair = contacts.geom
-        world = contacts.worldid.long()
-        active = (contacts.dim > 0) & (contacts.dist <= 0) & (world >= 0) & (world < self.n)
-        # Warp reuses contact allocations. Slots >= nacon retain old dim/geom/
-        # world/efc values and must never contribute to labels or reward.
-        active &= torch.arange(contacts.dim.shape[0], device=self.device) < self.sim.data.nacon[0]
-        ground = (pair[:, 0] == self.ground_id) | (pair[:, 1] == self.ground_id)
-        other_geom = torch.where(pair[:, 0] == self.ground_id, pair[:, 1], pair[:, 0])
-        body = self.geom_body[other_geom.clamp(0, self.model.ngeom - 1).long()]
-        valid = active & ground
-        tip = torch.zeros((self.n, 5), dtype=torch.float32, device=self.device)
-        tip_force = torch.zeros_like(tip)
-        address = contacts.efc_address.long()
-        safe_world = world.clamp(0, self.n - 1)
-        safe_address = address.clamp(0, self.sim.data.efc.force.shape[1] - 1)
-        rows = self.sim.data.efc.force[safe_world[:, None], safe_address]
-        normal_force = torch.where(address >= 0, rows, 0).sum(-1).clamp(min=0)
-        normal_force = torch.where(valid & (contacts.dim == 3), normal_force, 0)
-        for finger in range(5):
-            mask = valid & (other_geom == self.tip_geoms[finger])
-            tip[:, finger].scatter_add_(0, safe_world, mask.to(tip.dtype))
-            tip_force[:, finger].scatter_add_(0, safe_world, torch.where(mask, normal_force, 0))
-        tip.clamp_(0, 1)
-        palm = torch.zeros(self.n, dtype=torch.float32, device=self.device)
-        palm_mask = valid & (body == self.palm_body)
-        palm.scatter_add_(0, safe_world, palm_mask.to(palm.dtype))
-        palm.clamp_(0, 1)
-        other = torch.zeros_like(palm)
-        other_mask = valid & (body != self.palm_body)
-        for finger_geom in self.tip_geoms:
-            other_mask &= other_geom != finger_geom
-        other.scatter_add_(0, safe_world, other_mask.to(other.dtype))
-        other.clamp_(0, 1)
-        return tip, tip_force, palm, other
+    def _contact_details(self, need_force=True):
+        data = self.sim.wp_data
+        c = data.contact
+        labels = torch.zeros((self.n, 7), device=self.device)
+        tip_force = torch.zeros((self.n, 5), device=self.device)
+        wp.launch(
+            _aggregate_ground_contacts, dim=c.dim.shape[0], device=self.sim.wp_device,
+            stream=self._torch_stream(), inputs=[
+                data.nacon, c.dim, c.dist, c.geom, c.worldid, c.efc_address,
+                data.efc.force, self._contact_kind, self.ground_id, need_force,
+                wp.from_torch(labels), wp.from_torch(tip_force),
+            ],
+        )
+        labels.clamp_(0, 1)
+        return labels[:, :5], tip_force, labels[:, 5], labels[:, 6]
+
+    def _torch_stream(self):
+        return wp.stream_from_torch(torch.cuda.current_stream(self.device)) if self.device.type == "cuda" else None
 
     def _contacts(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         tip, _, palm, other = self._contact_details()
@@ -202,7 +224,7 @@ class MjlabVectorEnv:
         qpos = self.sim.data.qpos
         quat = qpos[:, 3:7]
         gravity = _inverse_rotate(
-            quat, torch.tensor([0.0, 0.0, -1.0], device=self.device).expand(self.n, -1)
+            quat, self._down
         )
         angular = self.sim.data.qvel[:, 3:6]
         return torch.cat(
@@ -216,8 +238,8 @@ class MjlabVectorEnv:
             dim=-1,
         )
 
-    def _state(self) -> torch.Tensor:
-        contact, tip_force, palm, other = self._contact_details()
+    def _state(self, contacts=None) -> torch.Tensor:
+        contact, tip_force, palm, other = self._contact_details() if contacts is None else contacts
         parameters = torch.stack((self.friction_scale, self.gain_scale), dim=-1)
         return torch.cat(
             (
@@ -322,7 +344,7 @@ class MjlabVectorEnv:
         }
         return {"physical": physical, "memory": memory, "rng": self.rng.bit_generator.state}
 
-    def restore(self, snapshot):
+    def restore(self, snapshot, tensor=False):
         self.sim.reset()
         for name, values in snapshot["physical"].items():
             getattr(self.sim.data, name)[:] = torch.as_tensor(values, device=self.device)
@@ -338,10 +360,12 @@ class MjlabVectorEnv:
             self.sim.model.actuator_biasprm[ids, :, 1] = self.default_biasprm[:, 1][None] * self.gain_scale[:, None]
         self.sim.forward()
         self._sync()
-        return self._outputs()
+        return self._outputs(tensor)
 
-    def reset_done(self, done: np.ndarray, tensor=False):
+    def reset_done(self, done: np.ndarray, tensor=False, skip_empty=False):
         ids = torch.where(torch.as_tensor(done, device=self.device))[0]
+        if skip_empty and not ids.numel():
+            return None
         if ids.numel():
             self.sim.reset(ids)
             self.sim.data.qpos[ids[:, None], self.qidx[None, :]] = self.reference_q
@@ -369,9 +393,7 @@ class MjlabVectorEnv:
         quat = self._control_quat()
         local_v = _inverse_rotate(quat, qvel[:, :3])
         local_w = _inverse_rotate(self.control_offset.expand(self.n, -1), qvel[:, 3:6])
-        gravity = _inverse_rotate(
-            quat, torch.tensor([0.0, 0.0, -1.0], device=self.device).expand(self.n, -1)
-        )
+        gravity = _inverse_rotate(quat, self._down)
         tips = self._tip_v()
         contact, tip_force, palm, other = self._contact_details()
         tracking = torch.exp(
@@ -450,38 +472,54 @@ class MjlabVectorEnv:
             components["vertical_velocity"] = -2 * local_v[:, 2] ** 2
             components["roll_pitch_rate"] = -0.05 * torch.sum(local_w[:, :2] ** 2, dim=-1)
         reward = self.cfg.control_dt * sum(components.values())
-        return reward, components, contact, palm
+        return reward, components, (contact, tip_force, palm, other)
 
-    def step(self, actions: np.ndarray, tensor=False):
+    def _action(self, actions):
         action = torch.as_tensor(actions, dtype=torch.float32, device=self.device)
         if action.shape != (self.n, 20):
             raise ValueError(f"expected actions {(self.n, 20)}, got {tuple(action.shape)}")
-        action = torch.clamp(action, -self.cfg.action_limit, self.cfg.action_limit)
-        old_tip = self._tip_v().clone()
-        old_joint_velocity = self.sim.data.qvel[:, 6:].clone()
-        self.target = torch.clamp(
+        return torch.clamp(action, -self.cfg.action_limit, self.cfg.action_limit)
+
+    def _prepare(self, action):
+        self.target.copy_(torch.clamp(
             self.target + self.cfg.action_scale * torch.tanh(action),
             self.limits[:, 0],
             self.limits[:, 1],
-        )
-        self.delay = torch.cat((self.delay[:, 1:], self.target[:, None]), dim=1)
+        ))
+        self.delay.copy_(torch.cat((self.delay[:, 1:], self.target[:, None]), dim=1))
         alpha = 1 - math.exp(-2 * math.pi * self.cfg.filter_hz * self.cfg.control_dt)
-        self.filtered = self.filtered + alpha * (self.delay[:, 0] - self.filtered)
-        self._sync()
-        self.sim.data.ctrl[:] = self.filtered
-        for _ in range(self.decimation):
-            self.sim.step()
-        self.sim.forward()
-        self._sync()
-        reward, components, contact, palm = self._reward(action, old_tip, old_joint_velocity)
-        self.previous_action = action
+        self.filtered.copy_(self.filtered + alpha * (self.delay[:, 0] - self.filtered))
+        self.sim.data.ctrl.copy_(self.filtered)
+
+    def _simulate(self):
+        with wp.ScopedStream(self._torch_stream()):
+            if self._control_graph is not None:
+                wp.capture_launch(self._control_graph)
+                return
+            for _ in range(self.decimation):
+                self.sim.step()
+            self.sim.forward()
+
+    def capture_control(self):
+        """Record a single Warp graph for all substeps of a control transition."""
+        import mujoco_warp as mjwarp
+
+        if not self.sim.use_cuda_graph:
+            raise RuntimeError("captured control requires Warp CUDA graphs")
+        with wp.ScopedDevice(self.sim.wp_device), wp.ScopedCapture() as capture:
+            for _ in range(self.decimation):
+                mjwarp.step(self.sim.wp_model, self.sim.wp_data)
+            mjwarp.forward(self.sim.wp_model, self.sim.wp_data)
+        self._control_graph = capture.graph
+
+    def _observation_step(self, action):
+        self.previous_action.copy_(action)
         self.steps += 1
-        self.history = torch.cat((self.history[:, 1:], self._frame()[:, None]), dim=1)
+        self.history.copy_(torch.cat((self.history[:, 1:], self._frame()[:, None]), dim=1))
+
+    def _terminated(self, palm):
         qpos = self.sim.data.qpos
-        down = _inverse_rotate(
-            self._control_quat(),
-            torch.tensor([0.0, 0.0, -1.0], device=self.device).expand(self.n, -1),
-        )
+        down = _inverse_rotate(self._control_quat(), self._down)
         terminated = (
             (palm > 0)
             | (qpos[:, 2] < 0.04)
@@ -489,23 +527,43 @@ class MjlabVectorEnv:
             | (down[:, 1].abs() > math.sin(math.radians(30)))
             | (~torch.isfinite(qpos).all(dim=-1))
         )
-        if self.cfg.task == "recovery":
-            terminated = torch.zeros_like(terminated)
+        return torch.zeros_like(terminated) if self.cfg.task == "recovery" else terminated
+
+    def step_progress(self, actions):
+        """Physical forward, shared controller and safety checks for nominal line search."""
+        action = self._action(actions)
+        self._prepare(action)
+        self._simulate()
+        return self._progress_result(action)
+
+    def _progress_result(self, action):
+        _, _, palm, other = self._contact_details(need_force=False)
+        self._observation_step(action)
+        return self._terminated(palm), (palm > 0) | (other > 0)
+
+    def step(self, actions: np.ndarray, tensor=False):
+        action = self._action(actions)
+        old_tip = self._tip_v()
+        old_joint_velocity = self.sim.data.qvel[:, 6:].clone()
+        self._prepare(action)
+        self._simulate()
+        reward, components, contacts = self._reward(action, old_tip, old_joint_velocity)
+        self._observation_step(action)
+        terminated = self._terminated(contacts[2])
         truncated = self.steps >= round(self.cfg.episode_seconds / self.cfg.control_dt)
-        obs, state = self._outputs(tensor)
+        obs, state = self.history.flatten(1).clone(), self._state(contacts)
         if tensor:
             return obs, state, reward, terminated, truncated, components
         reward_np = reward.detach().cpu().numpy().copy()
         terminated_np = terminated.detach().cpu().numpy().copy()
         truncated_np = truncated.detach().cpu().numpy().copy()
-        contact_np = contact.detach().cpu().numpy()
-        tip_force_np = self._contact_details()[1].detach().cpu().numpy()
-        palm_np = palm.detach().cpu().numpy()
+        obs, state = obs.detach().cpu().numpy(), state.detach().cpu().numpy()
+        contact_np, tip_force_np, palm_np, _ = (x.detach().cpu().numpy() for x in contacts)
         velocity_np = self.sim.data.qvel[:, :3].detach().cpu().numpy()
         control_velocity_np = _inverse_rotate(
             self._control_quat(), self.sim.data.qvel[:, :3]
         ).detach().cpu().numpy()
-        position_np = qpos[:, :3].detach().cpu().numpy()
+        position_np = self.sim.data.qpos[:, :3].detach().cpu().numpy()
         component_np = {k: v.detach().cpu().numpy() for k, v in components.items()}
         infos = [
             {

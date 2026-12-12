@@ -2,35 +2,49 @@
 
 from __future__ import annotations
 
-import json
-import hashlib
 import copy
+import hashlib
+import json
 import os
+import shutil
 import subprocess
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-import numpy as np
 import mujoco
+import numpy as np
 import torch
 from tensordict import TensorDict
 
 from .env import MODEL, STANCE, CpuVectorEnv, EnvConfig, WujiEnv
+from .exploration import MotorExplorer, warmup_transitions
+from .kinematics import DifferentiableFingertips
 from .learners import BpttTrainer, DmoTrainer, PPOTrainer, WorldModelTrainer
 from .models import DYNAMICS_VERSION, Actor, Critic, Dynamics, StateLayout
-from .kinematics import DifferentiableFingertips
 from .replay_buffer import FieldSpec, ReplayBuffer
-from .exploration import MotorExplorer, warmup_transitions
-
 
 ROOT = Path(__file__).resolve().parents[2]
-RESUME_BUDGET_FIELDS = {"max_physical_steps", "max_iterations", "max_runtime_seconds", "max_imagined_transitions"}
+RESUME_BUDGET_FIELDS = {
+    "checkpoint_interval", "max_physical_steps", "max_iterations", "max_runtime_seconds",
+    "max_imagined_transitions",
+}
+SCALING_FIELDS = {
+    "num_envs", "replay_capacity", "rollout_steps", "actor_batch_size", "horizon", "max_horizon",
+    "wm_batch_size", "wm_batches", "wm_horizon", "matmul_precision", "evaluation_interval",
+    "wm_mlp_bf16", "compile_dynamics",
+}
 
 
 def resume_config_compatible(previous, current, phase=False):
-    excluded = RESUME_BUDGET_FIELDS | ({"resume_phase", "hypothesis", "policy_probe_interval", "policy_probe_protocol"} if phase else set())
+    excluded = RESUME_BUDGET_FIELDS | ({
+        "resume_phase", "hypothesis", "policy_probe_interval", "policy_probe_protocol",
+        "policy_probe_scales", "policy_probe_graph", "validation_datasets", "cpu_audit_interval",
+        "policy_probe_steps", "policy_probe_anchors", "policy_probe_combined",
+    } if phase else set())
+    if phase and current.get("resume_phase", {}).get("migrate"):
+        excluded |= SCALING_FIELDS
     return {k: v for k, v in previous.items() if k not in excluded} == {
         k: v for k, v in current.items() if k not in excluded
     }
@@ -374,12 +388,21 @@ def train(
     result_root=None,
     checkpoint_callback=None,
     backend_override=None,
+    run_name=None,
+    stop_requested=None,
+    training_deadline=None,
+    checkpoint_seconds=None,
+    profile_iterations=None,
+    audit_checkpoint=None,
 ):
-    cfg = load_config(config_name)
-    phase = cfg.get("resume_phase")
+    cfg = copy.deepcopy(config_name) if isinstance(config_name, dict) else load_config(config_name)
+    phase = cfg.get("resume_phase") if resume is None else None
+    migrate = bool(phase and phase.get("migrate"))
+    managed = training_deadline is not None
     if backend_override is not None:
         cfg["sim_backend"] = backend_override
     fingerprints = artifact_hashes(cfg)
+    torch.set_float32_matmul_precision(cfg.get("matmul_precision", "highest"))
     torch.manual_seed(seed)
     np.random.seed(seed)
     t0 = time.monotonic()
@@ -403,9 +426,7 @@ def train(
     tensor_mode = backend == "mjlab_warp" and cfg["method"] in {"dmo", "dwm", "wm"}
     if tensor_mode and (learner_device.type != "cuda" or env.device != learner_device):
         raise RuntimeError("Warp model-based training requires matching CUDA simulation and learner devices")
-    obs_np, state_np = env.reset()
-    if tensor_mode:
-        obs_np, state_np = env._outputs(tensor=True)
+    obs_np, state_np = env.reset(tensor=True) if tensor_mode else env.reset()
     exploration_state = (
         torch.zeros((n, 20), device=learner_device) if tensor_mode
         else np.zeros((n, 20), dtype=np.float32)
@@ -438,6 +459,9 @@ def train(
         control_offset=env.reference.control_offset,
         geometry_features=cfg.get("wm_geometry_features", False),
     ).to(learner_device)
+    dynamics.mlp_bf16 = bool(cfg.get("wm_mlp_bf16", False))
+    if cfg.get("compile_dynamics", False):
+        dynamics.compile(dynamic=False)
     if not resume and not phase and cfg.get("pretrained_world_model"):
         pretrained_path = Path(cfg["pretrained_world_model"])
         if pretrained_path.is_dir():
@@ -504,6 +528,11 @@ def train(
         bptt, env_cfg, batch_size=int(cfg.get("actor_batch_size", 8)),
         backend=backend, sim_device=cfg.get("sim_device", "cuda:0"),
         probe_protocol=cfg.get("policy_probe_protocol", "replay_short"),
+        probe_scales=tuple(cfg.get("policy_probe_scales", (0., .25, .5, 1.))),
+        probe_graph=bool(cfg.get("policy_probe_graph", False)),
+        probe_steps=cfg.get("policy_probe_steps"),
+        probe_anchors=tuple(cfg.get("policy_probe_anchors", ())),
+        probe_combined=bool(cfg.get("policy_probe_combined", False)),
     ) if cfg["method"] == "dmo" else None
     ppo = PPOTrainer(
         actor,
@@ -553,12 +582,13 @@ def train(
                 float(label_meta["epsilon_effective_rad"]),
             )
     root = Path(result_root or ROOT / "outputs/runs")
+    training_base = 0.
     if resume or phase:
         if phase:
             source = root / phase["run"] / phase.get("checkpoint", "checkpoint.pt")
-            run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8]
+            run_id = run_name or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8]
             run_dir = root / run_id
-            run_dir.mkdir(parents=True, exist_ok=False)
+            run_dir.mkdir(parents=True, exist_ok=managed)
         else:
             run_dir = root / resume
             source = run_dir / "checkpoint.pt"
@@ -574,7 +604,8 @@ def train(
         if not resume_config_compatible(checkpoint["config"], cfg, phase=bool(phase)) or checkpoint["seed"] != seed:
             raise ValueError("resume config or seed mismatch")
         actor.load_state_dict(checkpoint["actor"])
-        bptt.horizon = checkpoint.get("policy_horizon", bptt.horizon)
+        if not migrate or checkpoint["config"].get("horizon") == cfg.get("horizon"):
+            bptt.horizon = checkpoint.get("policy_horizon", bptt.horizon)
         critic.load_state_dict(checkpoint["critic"])
         dynamics.load_state_dict(checkpoint["dynamics"])
         wm.optimizer.load_state_dict(checkpoint["wm_optimizer"])
@@ -587,15 +618,28 @@ def train(
             raise ValueError("policy snapshot has no replay; resume a training checkpoint")
         # Copy into the allocated buffer so loading a large checkpoint does not
         # allocate a second replay of the same size on the GPU.
-        for field in replay._storage.keys():
-            replay._storage[field][:, :saved_replay.batch_size[1]].copy_(saved_replay[field])
-        replay._step, replay.num_transitions = checkpoint["replay_step"], checkpoint["replay_count"]
+        replay.restore(saved_replay, checkpoint["replay_count"], checkpoint["replay_step"],
+                       checkpoint.get("replay_lane_counts"), migrate=migrate)
         if "env_snapshot" not in checkpoint:
             raise ValueError("checkpoint lacks the physical controller snapshot")
-        obs_np, state_np = env.restore(checkpoint["env_snapshot"])
+        snapshot = checkpoint["env_snapshot"]
+        previous_n = int(checkpoint["config"]["num_envs"])
+        common = min(previous_n, n)
+        if migrate and previous_n != n:
+            if not tensor_mode:
+                raise ValueError("changing the number of environments requires CUDA Warp")
+            expanded = env.snapshot()
+            for group in ("physical", "memory"):
+                for field, values in expanded[group].items():
+                    values[:common] = snapshot[group][field][:common]
+            expanded["rng"] = snapshot["rng"]
+            snapshot = expanded
         if tensor_mode:
-            obs_np, state_np = env._outputs(tensor=True)
-        exploration_state = checkpoint.get("exploration_state", exploration_state)
+            obs_np, state_np = env.restore(snapshot, tensor=True)
+        else:
+            obs_np, state_np = env.restore(snapshot)
+        previous_exploration = checkpoint.get("exploration_state", exploration_state)
+        exploration_state[:common] = previous_exploration[:common]
         if tensor_mode:
             exploration_state = torch.as_tensor(exploration_state, device=learner_device)
         torch.set_rng_state(checkpoint["torch_rng"])
@@ -603,7 +647,7 @@ def train(
             torch.cuda.set_rng_state_all(checkpoint["cuda_rng_states"])
         np.random.set_state(checkpoint["numpy_rng"])
         if motor_explorer is not None:
-            motor_explorer.load_state_dict(checkpoint["motor_explorer"])
+            motor_explorer.load_state_dict(checkpoint["motor_explorer"], migrate=migrate)
         if historical is not None:
             historical.rng.bit_generator.state = checkpoint["historical_rng"]
         start_iteration = checkpoint["iteration"] + 1
@@ -614,8 +658,11 @@ def train(
         actor_updates = checkpoint.get("actor_updates", 0)
         evaluation_physical_steps = checkpoint.get("evaluation_physical_steps", 0)
         best_score = checkpoint.get("best_score", float("-inf"))
+        control_steps = checkpoint.get("control_steps", physical_steps // previous_n)
+        if resume:
+            training_base = float(checkpoint.get("training_seconds", 0))
     else:
-        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8]
+        run_id = run_name or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8]
         run_dir = root / run_id
         run_dir.mkdir(parents=True, exist_ok=False)
         start_iteration = physical_steps = imagined_steps = evaluation_physical_steps = 0
@@ -623,7 +670,9 @@ def train(
         policy_verification_steps = 0
         actor_updates = 0
         best_score = float("-inf")
-    from .experience import provenance
+        control_steps = 0
+    from .experience import atomic_json, provenance
+    from .campaign import read_json
     execution_metadata = provenance(cfg, seed, backend)
     if resume or phase:
         execution_metadata["resume_budget_changes"] = {
@@ -634,11 +683,42 @@ def train(
             execution_metadata["parent_checkpoint"] = str(source)
             execution_metadata["algorithm_phase_changes"] = {
                 key: {"previous": checkpoint["config"].get(key), "current": cfg.get(key)}
-                for key in ("hypothesis", "policy_probe_interval", "policy_probe_protocol")
+                for key in {"hypothesis", "policy_probe_interval", "policy_probe_protocol"} | SCALING_FIELDS
                 if checkpoint["config"].get(key) != cfg.get(key)
             }
+            if migrate:
+                counts = checkpoint.get("replay_lane_counts")
+                execution_metadata["replay_migration"] = dict(
+                    source_envs=previous_n, target_envs=n,
+                    source_transitions=int(counts.sum()) if counts is not None
+                    else previous_n * checkpoint["replay_count"],
+                    retained_transitions=int(replay._lane_counts.sum()) if replay._lane_counts is not None
+                    else n * replay.num_transitions,
+                    restored_physics_lanes=common,
+                )
+                del counts
+        if managed:
+            # Adam can keep CPU counters by reference after load_state_dict.
+            # Release every mapped storage before Modal reloads its volume.
+            for optimizer in (wm.optimizer, bptt.actor_optimizer, bptt.critic_optimizer, ppo.optimizer):
+                for state in optimizer.state.values():
+                    state.update({key: value.clone() for key, value in state.items()
+                                  if isinstance(value, torch.Tensor) and value.device.type == "cpu"})
+            del checkpoint, saved_replay, snapshot, previous_exploration
     (run_dir / "config.json").write_text(json.dumps(dict(config=cfg, seed=seed, artifact_hashes=fingerprints, execution=execution_metadata), indent=2))
     logs = run_dir / "metrics.jsonl"
+    if resume and managed and logs.exists():
+        # Modal can persist metrics after the last durable training state.
+        # Replay only iterations after the checkpoint, without duplicate rows.
+        with logs.open("rb+") as history:
+            while line := history.readline():
+                try:
+                    iteration_number = json.loads(line)["iteration"]
+                except (ValueError, KeyError):
+                    iteration_number = start_iteration
+                if iteration_number >= start_iteration:
+                    history.truncate(history.tell() - len(line))
+                    break
     wandb_run = None
     if cfg.get("logging_backend", "local") == "wandb" and os.environ.get("WANDB_API_KEY"):
         import wandb
@@ -651,15 +731,45 @@ def train(
             config={"seed": seed, **cfg},
         )
     limits = torch.as_tensor(env.reference.limits, dtype=torch.float32, device=learner_device)
+    validation = {}
+    if cfg.get("validation_datasets") and profile_iterations is None:
+        from .experience import HistoricalReplay
+
+        expected = {key: fingerprints[key] for key in ("stance_sha256", "mjcf_sha256", "dynamics_version")}
+        for dataset in cfg["validation_datasets"]:
+            validation[dataset] = {
+                h: HistoricalReplay(dataset, h, split=1, seed=1729, expected=expected).sample(256, learner_device)
+                for h in (1, 4, 8, 16)
+            }
+
+    def validate_dynamics(iteration):
+        from .offline import measure_rollouts
+
+        directory = run_dir / "world_model_validation"
+        directory.mkdir(exist_ok=True)
+        report = {dataset: measure_rollouts(dynamics, samples, limits)
+                  for dataset, samples in validation.items()}
+        atomic_json(directory / f"{iteration:09d}.json", dict(iteration=iteration, datasets=report))
+
     max_steps = int(cfg.get("max_physical_steps", 10000))
     max_imagined = int(cfg.get("max_imagined_transitions", 10**12))
     max_iters = int(cfg.get("max_iterations", 100))
+    if profile_iterations is not None:
+        max_iters = start_iteration + profile_iterations
     max_seconds = float(cfg.get("max_runtime_seconds", 3600))
     method = cfg["method"]
     if method not in {"dwm", "dmo", "ppo", "wm"}:
         raise ValueError(f"unknown method {method}")
 
-    def save_checkpoint(iteration, name="checkpoint.pt"):
+    training_start = None
+    committed_seconds = training_base
+
+    def elapsed():
+        return training_base + (time.monotonic() - training_start if training_start is not None else 0.)
+
+    def save_checkpoint(iteration, name="checkpoint.pt", publish=True):
+        nonlocal committed_seconds
+        snapshot_seconds = elapsed()
         stored_replay = None
         if name == "checkpoint.pt":
             stored_replay = (replay._storage if replay.num_transitions == replay.buffer_size
@@ -676,6 +786,7 @@ def train(
                 physical_gradient_steps=physical_gradient_steps,
                 policy_verification_steps=policy_verification_steps,
                 actor_updates=actor_updates,
+                training_seconds=snapshot_seconds,
                 policy_horizon=bptt.horizon,
                 best_score=best_score,
                 actor=actor.state_dict(),
@@ -692,6 +803,8 @@ def train(
                 replay_storage=stored_replay,
                 replay_step=replay._step,
                 replay_count=replay.num_transitions,
+                replay_lane_counts=replay._lane_counts if stored_replay is not None else None,
+                control_steps=control_steps,
                 env_snapshot=env.snapshot(),
                 exploration_state=exploration_state,
                 motor_explorer=motor_explorer.state_dict() if motor_explorer else None,
@@ -704,10 +817,18 @@ def train(
             ),
             run_dir / name,
         )
-        if checkpoint_callback is not None:
+        if name == "checkpoint.pt" and managed:
+            atomic_json(run_dir / "checkpoint_meta.json", dict(iteration=iteration,
+                        training_seconds=snapshot_seconds, physical_steps=physical_steps,
+                        actor_updates=actor_updates, best_score=best_score))
+        if publish and checkpoint_callback is not None:
             checkpoint_callback()
+        if name == "checkpoint.pt":
+            committed_seconds = snapshot_seconds
 
-    if not resume and not phase:
+    if profile_iterations is not None:
+        pass
+    elif not resume and not phase:
         baseline = (evaluate_warp if tensor_mode else evaluate)(actor, cfg, seeds=(1000, 1001, 1002), varied=False)
         evaluation_physical_steps += sum(x["physical_steps"] for x in baseline)
         best_score = physical_selection_score(baseline)
@@ -717,6 +838,54 @@ def train(
     elif phase:
         save_checkpoint(start_iteration - 1, "initial_checkpoint.pt")
         save_checkpoint(start_iteration - 1, "best_checkpoint.pt")
+    if managed and not resume:
+        save_checkpoint(start_iteration - 1)
+    if validation and not resume:
+        validate_dynamics(start_iteration - 1)
+    audit_path = run_dir / "cpu_audit_state.json"
+    audit_state = read_json(audit_path, {}) if audit_checkpoint else {}
+
+    def audit_policy(iteration, *, schedule=False):
+        pending = audit_state.get("pending")
+        if pending is not None:
+            report = read_json(run_dir / Path(pending).with_suffix(".json"))
+            if report is None:
+                return
+            prior = audit_state.get("approved")
+            previous_score = audit_state.get("score", -1000.)
+            approved = report["passed"] and report["score"] >= previous_score - 0.001
+            audit_state.update(pending=None, last_result=dict(
+                checkpoint=pending, score=report["score"], passed=report["passed"], accepted=approved,
+            ))
+            if approved and (prior is None or report["score"] > previous_score):
+                cpu_best = run_dir / "cpu_best_checkpoint.pt"
+                staged = cpu_best.with_suffix(".tmp")
+                shutil.copyfile(run_dir / pending, staged)
+                os.replace(staged, cpu_best)
+                audit_state.update(approved=pending, score=report["score"])
+                if dmo and dmo.progress_probe:
+                    dmo.progress_probe.anchors = None
+            if not approved:
+                known = torch.load(run_dir / (prior or "initial_checkpoint.pt"), map_location="cpu",
+                                   weights_only=False)
+                actor.load_state_dict(known["actor"])
+                bptt.actor_optimizer.load_state_dict(known["actor_optimizer"])
+                if dmo and dmo.progress_probe:
+                    dmo.progress_probe.anchors = None
+                audit_state["rollbacks"] = audit_state.get("rollbacks", 0) + 1
+                save_checkpoint(iteration, publish=False)
+            atomic_json(audit_path, audit_state)
+            checkpoint_callback()
+        if schedule:
+            name = f"audits/iteration-{max(0, iteration)}-{uuid.uuid4().hex[:8]}.pt"
+            atomic_save(dict(actor=actor.state_dict(), actor_optimizer=bptt.actor_optimizer.state_dict(),
+                             config=cfg, iteration=iteration), run_dir / name)
+            checkpoint_callback()
+            call_id = audit_checkpoint(name)
+            audit_state.update(pending=name, call_id=call_id, pending_at=time.time())
+            atomic_json(audit_path, audit_state)
+            checkpoint_callback()
+
     best_actor_state = copy.deepcopy(actor.state_dict())
     best_actor_optimizer_state = copy.deepcopy(bptt.actor_optimizer.state_dict())
     if resume and (run_dir / "best_checkpoint.pt").exists():
@@ -725,10 +894,28 @@ def train(
         best_actor_optimizer_state = best_payload["actor_optimizer"]
 
     last_iteration = last_checkpoint_iteration = start_iteration - 1
+    training_start = time.monotonic()
+    last_checkpoint_time = training_start
+    stop_reason = "iteration_cap"
     for iteration in range(start_iteration, max_iters):
-        if physical_steps >= max_steps or time.monotonic() - t0 >= max_seconds:
+        if stop_requested is not None and stop_requested():
+            stop_reason = "stop_requested"
             break
-        lift_weight = lift_weight_for_steps(cfg, physical_steps, n)
+        if physical_steps >= max_steps:
+            stop_reason = "physics_cap"
+            break
+        budget_exhausted = (
+            elapsed() >= training_deadline if managed else time.monotonic() - t0 >= max_seconds
+        )
+        if budget_exhausted:
+            stop_reason = "segment_budget"
+            break
+        if audit_checkpoint:
+            audit_policy(iteration - 1, schedule=(
+                iteration == start_iteration and not audit_state
+                or iteration % int(cfg.get("cpu_audit_interval", 128)) == 0
+            ))
+        lift_weight = lift_weight_for_steps(cfg, control_steps * n, n)
         env_cfg.lift_weight = lift_weight
         bptt.lift_weight = lift_weight
         if physical_steps < int(cfg.get("normalizer_freeze_steps", 10**12)):
@@ -771,10 +958,11 @@ def train(
             elif motor_explorer is not None:
                 with torch.no_grad():
                     action_t = motor_explorer.actions(
-                        state_t, L, actor(obs_t), warmup=physical_steps < warmup_required or method == "wm"
+                        state_t, L, actor(obs_t),
+                        warmup=(actor_updates == 0 and physical_steps < warmup_required) or method == "wm",
                     )
                 logp_t = torch.zeros(n, device=learner_device)
-            elif method == "wm" or physical_steps < warmup_required:
+            elif method == "wm" or (actor_updates == 0 and physical_steps < warmup_required):
                 warmup_limit = float(cfg.get("warmup_action_limit", 0.15))
                 rho = float(cfg.get("exploration_rho", 0.0))
                 if tensor_mode:
@@ -894,34 +1082,40 @@ def train(
             done_mask = terminated | truncated
             if motor_explorer is not None:
                 motor_explorer.reset(done_mask)
-            if tensor_mode or done_mask.any():
+            if tensor_mode:
+                exploration_state.masked_fill_(done_mask[:, None], 0)
+                reset = env.reset_done(done_mask, tensor=True, skip_empty=True)
+                if reset is not None:
+                    next_obs, next_state = reset
+            elif done_mask.any():
                 exploration_state[done_mask] = 0
-                reset_obs, reset_state = env.reset_done(done_mask, tensor=tensor_mode) if tensor_mode else env.reset_done(done_mask)
-                next_obs[done_mask], next_state[done_mask] = (
-                    reset_obs[done_mask],
-                    reset_state[done_mask],
-                )
+                reset_obs, reset_state = env.reset_done(done_mask)
+                next_obs[done_mask], next_state[done_mask] = reset_obs[done_mask], reset_state[done_mask]
             obs_np, state_np = next_obs, next_state
             physical_steps += n
+            control_steps += 1
             if physical_steps >= max_steps:
                 break
         if not physical_rewards:
             break
         if tensor_mode:
-            physical_rewards = torch.cat(physical_rewards).cpu().numpy().tolist()
-            component_totals = {k: float(v) for k, v in component_totals.items()}
-            fingertip_contact_total = float(gpu_totals["contacts"])
-            palm_contact_total = float(gpu_totals["palm"])
-            forward_velocity_total = float(gpu_totals["velocity"])
-            command_forward_velocity_total = float(gpu_totals["command_velocity"])
-            velocity_error_total = float(gpu_totals["velocity_error"])
-            action_magnitude_total = float(gpu_totals["action_magnitude"])
-            completed_episodes = int(gpu_totals["completed"])
-            falls = int(gpu_totals["falls"])
-            tip_force_total = gpu_vectors["tip_force"].cpu().numpy()
-            load_bearing_total = gpu_vectors["load"].cpu().numpy()
-            action_absolute_total = gpu_vectors["action_absolute"].cpu().numpy()
-            action_saturation_total = gpu_vectors["action_saturation"].cpu().numpy()
+            count = len(physical_rewards) * n
+            scalar_keys = ("contacts", "palm", "velocity", "command_velocity", "velocity_error",
+                           "action_magnitude", "completed", "falls")
+            scalar = torch.stack([torch.stack(physical_rewards).mean(),
+                                  *(gpu_totals[key] for key in scalar_keys), *component_totals.values()])
+            packed = torch.cat([scalar, *gpu_vectors.values()]).cpu().numpy()
+            (reward_mean, fingertip_contact_total, palm_contact_total, forward_velocity_total,
+             command_forward_velocity_total, velocity_error_total, action_magnitude_total,
+             completed_episodes, falls) = map(float, packed[:9])
+            completed_episodes, falls = int(completed_episodes), int(falls)
+            component_end = 9 + len(component_totals)
+            component_totals = dict(zip(component_totals, map(float, packed[9:component_end])))
+            tip_force_total, load_bearing_total, action_absolute_total, action_saturation_total = (
+                np.split(packed[component_end:], [5, 10, 30])
+            )
+        else:
+            count, reward_mean = len(physical_rewards), float(np.mean(physical_rewards))
         collection_seconds = time.monotonic() - collect_start
         cuda_available = torch.cuda.is_available()
         gpu_free_bytes, gpu_total_bytes = torch.cuda.mem_get_info() if cuda_available else (0, 0)
@@ -934,7 +1128,7 @@ def train(
             "learner_device": str(learner_device),
             "physical_steps": physical_steps,
             "warmup_required_transitions": warmup_required,
-            "physical_seconds_per_env": physical_steps / n * env_cfg.control_dt,
+            "physical_seconds_per_env": control_steps * env_cfg.control_dt,
             "lift_weight": lift_weight,
             "evaluation_physical_steps": evaluation_physical_steps,
             "imagined_steps": imagined_steps,
@@ -942,27 +1136,27 @@ def train(
             "policy_verification_steps": policy_verification_steps,
             "total_physical_interactions": physical_steps + physical_gradient_steps + evaluation_physical_steps + policy_verification_steps,
             "actor_updates": actor_updates,
-            "physical_reward_mean": float(np.mean(physical_rewards)),
+            "physical_reward_mean": reward_mean,
             "reward_components_mean": {
-                key: value / len(physical_rewards) for key, value in component_totals.items()
+                key: value / count for key, value in component_totals.items()
             },
-            "fingertip_contacts_mean": fingertip_contact_total / len(physical_rewards),
-            "palm_contact_rate": palm_contact_total / len(physical_rewards),
-            "forward_velocity_mean": forward_velocity_total / len(physical_rewards),
-            "command_forward_velocity_mean": command_forward_velocity_total
-            / len(physical_rewards),
-            "velocity_tracking_error_mean": velocity_error_total / len(physical_rewards),
-            "action_magnitude_mean": action_magnitude_total / len(physical_rewards),
-            "action_absolute_mean": (action_absolute_total / len(physical_rewards)).tolist(),
-            "action_saturation_fraction": (action_saturation_total / len(physical_rewards)).tolist(),
-            "tip_normal_force_mean_n": (tip_force_total / len(physical_rewards)).tolist(),
-            "load_bearing_fraction": (load_bearing_total / len(physical_rewards)).tolist(),
-            "index_joint_margin_mean_rad": (index_margin_total / len(physical_rewards)).tolist() if backend == "cpu" else None,
+            "fingertip_contacts_mean": fingertip_contact_total / count,
+            "palm_contact_rate": palm_contact_total / count,
+            "forward_velocity_mean": forward_velocity_total / count,
+            "command_forward_velocity_mean": command_forward_velocity_total / count,
+            "velocity_tracking_error_mean": velocity_error_total / count,
+            "action_magnitude_mean": action_magnitude_total / count,
+            "action_absolute_mean": (action_absolute_total / count).tolist(),
+            "action_saturation_fraction": (action_saturation_total / count).tolist(),
+            "tip_normal_force_mean_n": (tip_force_total / count).tolist(),
+            "load_bearing_fraction": (load_bearing_total / count).tolist(),
+            "index_joint_margin_mean_rad": (index_margin_total / count).tolist() if backend == "cpu" else None,
             "completed_episodes": completed_episodes,
             "falls": falls,
             "wall_seconds": time.monotonic() - t0,
+            "training_seconds": elapsed(),
             "collection_seconds": collection_seconds,
-            "physical_transitions_per_second": len(physical_rewards)
+            "physical_transitions_per_second": count
             / max(collection_seconds, 1e-9),
             "gpu_model": torch.cuda.get_device_name(0) if cuda_available else None,
             "gpu_memory_used_bytes": gpu_used_bytes,
@@ -985,7 +1179,9 @@ def train(
                 )
             )
             stats["policy_optimization_seconds"] = time.monotonic() - policy_start
-        elif method in {"dwm", "dmo", "wm"} and physical_steps >= warmup_required:
+        elif (method in {"dwm", "dmo", "wm"}
+              and (physical_steps >= warmup_required or actor_updates > 0)
+              and replay.num_transitions >= int(cfg.get("wm_horizon", 1))):
             wm_start = time.monotonic()
             replay_sampling_seconds = 0.0
             for _ in range(int(cfg.get("wm_batches", 2))):
@@ -1064,7 +1260,8 @@ def train(
                     stats["physical_gradient_steps"] = physical_gradient_steps
                     stats["policy_optimization_seconds"] = time.monotonic() - policy_start
                     stats["actor_updates_per_second"] = 1 / max(stats["policy_optimization_seconds"], 1e-9)
-        if iteration % int(cfg.get("evaluation_interval", 10)) == 0:
+        improved = False
+        if profile_iterations is None and iteration % int(cfg.get("evaluation_interval", 10)) == 0:
             eval_start = time.monotonic()
             stats["evaluation"] = (evaluate_warp if tensor_mode else evaluate)(actor, cfg, seeds=(1000, 1001, 1002), varied=False)
             evaluation_physical_steps += sum(x["physical_steps"] for x in stats["evaluation"])
@@ -1075,7 +1272,8 @@ def train(
             stats["physical_selection_score"] = score
             if score > best_score:
                 best_score = score
-                save_checkpoint(iteration, "best_checkpoint.pt")
+                improved = True
+                save_checkpoint(iteration, "best_checkpoint.pt", publish=not managed)
                 best_actor_state = copy.deepcopy(actor.state_dict())
                 best_actor_optimizer_state = copy.deepcopy(bptt.actor_optimizer.state_dict())
             elif method == "dmo" and cfg.get("rollback_to_best", False) and score < best_score - 0.02:
@@ -1112,6 +1310,8 @@ def train(
             and gpu_used_bytes > float(memory_limit) * 1024**3
         )
         stats["gpu_memory_limit_exceeded"] = memory_exceeded
+        stats["iteration_finished_seconds"] = elapsed()
+        stats["recorded_at"] = time.time()
         with logs.open("a") as out:
             out.write(json.dumps(stats) + "\n")
         last_iteration = iteration
@@ -1119,17 +1319,51 @@ def train(
             wandb_run.log(
                 {k: v for k, v in stats.items() if isinstance(v, (int, float))}, step=physical_steps
             )
-        if (
-            iteration % int(cfg.get("checkpoint_interval", 10)) == 0
+        if profile_iterations is None and (
+            (not managed and iteration % int(cfg.get("checkpoint_interval", 10)) == 0)
             or physical_steps >= max_steps
             or memory_exceeded
+            or (managed and improved)
+            or (checkpoint_seconds is not None and time.monotonic() - last_checkpoint_time >= checkpoint_seconds)
         ):
             save_checkpoint(iteration)
             last_checkpoint_iteration = iteration
+            last_checkpoint_time = time.monotonic()
+        if managed and (iteration == start_iteration or iteration % 16 == 0):
+            print(json.dumps({k: stats.get(k) for k in (
+                "iteration", "training_seconds", "physical_steps", "physical_gradient_steps",
+                "policy_verification_steps", "actor_updates", "world_model_loss", "evaluation",
+                "physical_selection_score", "gpu_memory_used_bytes",
+            )}), flush=True)
+        if validation and iteration % 256 == 0:
+            validate_dynamics(iteration)
         if memory_exceeded:
+            stop_reason = "memory_limit"
             break
+    if profile_iterations is not None:
+        atomic_save(dict(actor=actor.state_dict(), config=cfg, iteration=last_iteration),
+                    run_dir / "final_checkpoint.pt")
+        return run_dir
     if last_iteration > last_checkpoint_iteration:
         save_checkpoint(last_iteration)
+
+    if managed:
+        # Intermediate segments have periodic evaluations and one resumable
+        # checkpoint. Run the held-out CPU audit explicitly via Modal check.
+        if audit_checkpoint:
+            audit_policy(last_iteration, schedule=True)
+        if validation:
+            validate_dynamics(last_iteration)
+        save_checkpoint(last_iteration, "final_checkpoint.pt", publish=False)
+        atomic_json(run_dir / "segment.json", dict(reason=stop_reason, iteration=last_iteration,
+                    training_seconds=committed_seconds, physical_steps=physical_steps,
+                    actor_updates=actor_updates, evaluation_physical_steps=evaluation_physical_steps,
+                    cpu_audit=audit_state))
+        if checkpoint_callback is not None:
+            checkpoint_callback()
+        if wandb_run is not None:
+            wandb_run.finish()
+        return run_dir
 
     # Held-out fixed-protocol evaluation, independent of checkpoint selection.
     evaluation_fn = evaluate_warp if tensor_mode else evaluate

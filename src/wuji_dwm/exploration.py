@@ -130,10 +130,14 @@ class MotorExplorer:
             "rng": self.generator.get_state(),
         }
 
-    def load_state_dict(self, state):
+    def load_state_dict(self, state, *, migrate=False):
         for name, value in state.items():
             if name == "rng":
                 self.generator.set_state(value.cpu())
+            elif migrate:
+                target = getattr(self, name)
+                common = min(len(target), len(value))
+                target[:common].copy_(value[:common])
             else:
                 setattr(self, name, value.to(self.device).clone())
 

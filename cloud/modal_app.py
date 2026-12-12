@@ -70,30 +70,41 @@ image = (
 
 @app.function(image=image, timeout=600, volumes={"/results": volume})
 def check(
-    steps: int = 20, evaluation_run: str | None = None, checkpoint: str = "best_checkpoint.pt"
+    steps: int = 20, evaluation_run: str | None = None, checkpoint: str = "best_checkpoint.pt",
+    audit: bool = False,
 ):
     import json
     import subprocess
 
     if evaluation_run is not None:
+        import re
+
         import torch
 
         from wuji_dwm.cli import load_actor
-        from wuji_dwm.runner import evaluate
+        from wuji_dwm.experience import atomic_json
+        from wuji_dwm.runner import evaluate, physical_selection_score
 
         volume.reload()
         root = Path("/results")
         run = root / evaluation_run
-        if not run.resolve().is_relative_to(root.resolve()) or checkpoint not in {
-            "best_checkpoint.pt",
-            "final_checkpoint.pt",
-            "checkpoint.pt",
-        }:
+        known = {"best_checkpoint.pt", "final_checkpoint.pt", "checkpoint.pt", "cpu_best_checkpoint.pt"}
+        valid = bool(re.fullmatch(r"audits/iteration-\d+-[0-9a-f]{8}\.pt", checkpoint)) if audit else checkpoint in known
+        if not run.resolve().is_relative_to(root.resolve()) or not valid:
             raise ValueError("invalid checkpoint location")
         torch.set_num_threads(2)
         actor, cfg = load_actor(run, checkpoint)
         cfg["env"].update(task="forward", command=[0.05, 0.0, 0.0], episode_seconds=20.0)
         result = evaluate(actor, cfg, seeds=(31000, 31001, 31002), varied=False, detailed=True)
+        if audit:
+            audit_result = dict(
+                checkpoint=checkpoint, episodes=result, score=physical_selection_score(result),
+                passed=all(row["completed_episode"] and not row["fell"]
+                           and not row["forbidden_contact_steps"] for row in result),
+            )
+            atomic_json(run / Path(checkpoint).with_suffix(".json"), audit_result)
+            volume.commit()
+            return audit_result
         export = run / (checkpoint.removesuffix(".pt") + "_actor.pt")
         torch.save(
             dict(
@@ -151,10 +162,11 @@ def check(
     }
 
 
-@app.function(image=image, timeout=3600, volumes={"/results": volume}, gpu="H100", max_containers=1)
+@app.function(image=image, timeout=3600, volumes={"/results": volume}, gpu="H100!", max_containers=1)
 def preflight(config: str = "forward_dmo_h100_30min", mode: str = "checks"):
     """Validate CUDA Warp and replay restoration without optimizer steps."""
     import hashlib
+    import subprocess
 
     import torch
 
@@ -168,7 +180,71 @@ def preflight(config: str = "forward_dmo_h100_30min", mode: str = "checks"):
     volume.reload()
     cfg = load_config(config)
     if not torch.cuda.is_available() or "H100" not in torch.cuda.get_device_name(0):
-        raise RuntimeError("H100 CUDA unavailable")
+        device = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, check=False)
+        raise RuntimeError(f"H100 CUDA unavailable, nvidia-smi returned {device.stdout.strip()}")
+    if mode == "h100_scaling" or mode.startswith("h100_scaling:"):
+        from datetime import datetime, timezone
+
+        from wuji_dwm.h100_benchmark import sweep
+
+        group = mode.partition(":")[2] or "all"
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        return sweep(cfg, f"/results/research/h100_scaling_{group}_{stamp}", volume.commit, group=group)
+    if mode == "h100_probe":
+        from wuji_dwm.cli import load_actor
+        from wuji_dwm.experience import atomic_json
+        from wuji_dwm.runner import evaluate
+        from wuji_dwm.warp_probe import WarpProgressProbe
+
+        import time
+
+        source = Path(cfg["resume_phase"]["run"])
+        baseline, _ = load_actor(source, "initial_checkpoint.pt")
+        candidate, _ = load_actor(source, "final_checkpoint.pt")
+        scales = (0., .25, .5, 1.)
+        result = dict(gpu=torch.cuda.get_device_name(), source=str(source), timings={})
+        actor = candidate.cuda().eval()
+        before = {name: value.cuda() for name, value in baseline.state_dict().items()}
+        after = actor.state_dict()
+        for graph in (False, True):
+            probe = WarpProgressProbe(actor, EnvConfig(**cfg["env"]), actor.norm.mean.device,
+                                      scales=scales, graph=graph)
+            durations = []
+            for _ in range(3):
+                t0 = time.perf_counter()
+                trials = probe.compare(before, after)
+                durations.append(time.perf_counter() - t0)
+            result["timings"]["graph" if graph else "eager"] = dict(seconds=durations, trials=trials)
+            del probe
+        if cfg.get("policy_probe_steps"):
+            for combined in (False, True):
+                short = WarpProgressProbe(
+                    actor, EnvConfig(**cfg["env"]), actor.norm.mean.device, scales=scales, graph=True,
+                    steps=cfg["policy_probe_steps"], anchor_steps=cfg["policy_probe_anchors"], combined=combined,
+                )
+                durations = []
+                for _ in range(4):
+                    t0 = time.perf_counter()
+                    trials = short.compare(before, after)
+                    durations.append(time.perf_counter() - t0)
+                name = "anchored_combined" if combined else "anchored"
+                result["timings"][name] = dict(seconds=durations, trials=trials,
+                                               steps=short.steps, anchors=short.anchor_steps)
+                del short
+        cpu = []
+        torch.set_num_threads(2)
+        for scale in scales:
+            baseline.load_state_dict({name: torch.lerp(before[name], param, scale).cpu()
+                                      for name, param in after.items()})
+            t0 = time.perf_counter()
+            metrics = evaluate(baseline, cfg, seeds=(33000,))[0]
+            cpu.append(dict(scale=scale, seconds=time.perf_counter() - t0, **metrics))
+        result["cpu"] = cpu
+        target = Path("/results/research") / f"h100_probe_{os.environ['WUJI_SOURCE_SHA256'][:12]}.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(target, result)
+        volume.commit()
+        return result
     if mode == "benchmark":
         from wuji_dwm.research import benchmark
 
@@ -344,11 +420,19 @@ def check_artifacts(config: str = "forward_dmo_h100_30min"):
     image=image,
     timeout=86400,
     volumes={"/results": volume},
-    gpu="H100",
+    gpu="H100!",
     max_containers=1,
+    retries=modal.Retries(max_retries=2, initial_delay=10),
     secrets=wandb_secrets,
 )
-def train(config: str = "forward_dwm_probe", seed: int = 42, resume: str | None = None):
+def train(
+    config: str = "forward_dwm_probe",
+    seed: int = 42,
+    resume: str | None = None,
+    campaign: str | None = None,
+    epoch: str | None = None,
+    ordinal: int = 0,
+):
     import json
 
     import numpy as np
@@ -359,17 +443,31 @@ def train(config: str = "forward_dwm_probe", seed: int = 42, resume: str | None 
     from wuji_dwm.runner import artifact_hashes, load_config
     from wuji_dwm.runner import train as run_training
 
+    if campaign is not None:
+        from wuji_dwm.campaign import APP, campaign_path, read_json, run_segment
+
+        volume.reload()
+        request = read_json(Path("/results") / campaign_path(campaign) / "request.json")
+        if request is None or request["epoch"] != epoch:
+            return {"state": "superseded", "epoch": epoch}
+        config = request["config"]
+
     if Path(config).is_absolute():
         volume.reload()
     cfg = load_config(config)
     if not 0 < float(cfg.get("max_runtime_seconds", 3600)) <= 85800:
         raise ValueError("runtime must leave at least 600 seconds before Modal's 24h timeout")
     if cfg.get("method") == "collect_motor":
-        from wuji_dwm.research import collect_motor
+        from wuji_dwm.research import collect_motor, coverage, verify_restoration
+
+        if campaign is not None:
+            raise ValueError("use campaign collect for physical experience generation")
 
         result = collect_motor(
             cfg, cfg["experience_output"], seed, checkpoint_callback=volume.commit
         )
+        coverage(cfg["experience_output"])
+        result["restoration"] = verify_restoration(cfg["experience_output"])
         volume.commit()
         return result
     if cfg.get("method") == "dmo":
@@ -430,6 +528,31 @@ def train(config: str = "forward_dwm_probe", seed: int = 42, resume: str | None 
             label_metadata = json.loads(str(labels["metadata"]))
         if label_metadata.get("source_count") != valid_count:
             raise RuntimeError("Jacobian labels do not match the uploaded experience")
+    if campaign is not None:
+        if cfg.get("method") != "dmo":
+            raise ValueError("managed H100 training requires DMO")
+
+        def enqueue(name, request_epoch, segment):
+            return (
+                modal.Function.from_name(APP, "train")
+                .spawn(campaign=name, epoch=request_epoch, ordinal=segment)
+                .object_id
+            )
+
+        def audit_checkpoint(run, checkpoint):
+            return check.spawn(evaluation_run=run, checkpoint=checkpoint, audit=True).object_id
+
+        return run_segment(
+            "/results",
+            campaign,
+            epoch,
+            ordinal,
+            modal.current_function_call_id(),
+            volume,
+            run_training,
+            enqueue,
+            audit_checkpoint,
+        )
     run = run_training(
         config,
         seed,

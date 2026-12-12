@@ -12,6 +12,41 @@ from .learners import WM_LOSS_SCALES, WorldModelTrainer
 from .models import Dynamics, StateLayout
 
 
+@torch.no_grad()
+def measure_rollouts(model, samples, limits):
+    """Compare fixed physical windows against a constant-velocity prediction."""
+    layout = model.layout
+    report = {}
+    for horizon, sample in samples.items():
+        first = sample["state"][:, 0]
+        state = first
+        for action in sample["action"].unbind(dim=1):
+            state = model(state, action, limits)
+        target = sample["next_state"][:, -1]
+        vel = slice(layout.qvel.start, layout.qvel.start + 3)
+        velocity_error = (state[:, vel] - target[:, vel]).norm(dim=-1)
+        persistence = (first[:, vel] - target[:, vel]).norm(dim=-1)
+        contact_changes = (sample["state"][..., layout.contact] != sample["next_state"][..., layout.contact])
+        contact_switch = contact_changes.flatten(1).any(dim=-1)
+        dot = (state[:, 3:7] * target[:, 3:7]).sum(-1).abs().clamp(0, 1)
+        switch_count = int(contact_switch.sum())
+        report[str(horizon)] = dict(
+            count=len(first),
+            root_position_m=float((state[:, :3] - target[:, :3]).norm(dim=-1).mean()),
+            base_velocity_m_s=float(velocity_error.mean()),
+            orientation_rad=float((2 * torch.acos(dot)).mean()),
+            force_rmse_n=float((state[:, layout.tip_force] - target[:, layout.tip_force]).square().mean().sqrt()),
+            contact_brier=float((state[:, layout.contact] - target[:, layout.contact]).square().mean()),
+            persistence_base_velocity_m_s=float(persistence.mean()),
+            contact_switch_windows=switch_count,
+            contact_switch_velocity_error_m_s=float(velocity_error[contact_switch].mean())
+            if switch_count else None,
+            contact_switch_persistence_m_s=float(persistence[contact_switch].mean())
+            if switch_count else None,
+        )
+    return report
+
+
 def finetune(checkpoint, dataset, output, updates=300, horizon=4, batch_size=128, lr=5e-5, seed=42):
     torch.manual_seed(seed)
     payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
@@ -57,38 +92,9 @@ def finetune(checkpoint, dataset, output, updates=300, horizon=4, batch_size=128
     output.mkdir(parents=True, exist_ok=False)
     history = []
 
-    @torch.no_grad()
     def measure():
         model.eval()
-        report = {}
-        for h, sample in validation.items():
-            state = sample["state"][:, 0]
-            for j in range(h):
-                state = model(state, sample["action"][:, j], limits)
-            target = sample["next_state"][:, -1]
-            position = (state[:, :3] - target[:, :3]).norm(dim=-1).mean()
-            base_v = (
-                (state[:, layout.qvel][:, :3] - target[:, layout.qvel][:, :3]).norm(dim=-1).mean()
-            )
-            force = (
-                (state[:, layout.tip_force] - target[:, layout.tip_force]).square().mean().sqrt()
-            )
-            brier = (state[:, layout.contact] - target[:, layout.contact]).square().mean()
-            dot = (state[:, 3:7] * target[:, 3:7]).sum(-1).abs().clamp(0, 1)
-            persistence_v = (
-                (sample["state"][:, 0, layout.qvel][:, :3] - target[:, layout.qvel][:, :3])
-                .norm(dim=-1)
-                .mean()
-            )
-            report[str(h)] = dict(
-                root_position_m=float(position),
-                base_velocity_m_s=float(base_v),
-                orientation_rad=float((2 * torch.acos(dot)).mean()),
-                force_rmse_n=float(force),
-                contact_brier=float(brier),
-                persistence_base_velocity_m_s=float(persistence_v),
-            )
-        return report
+        return measure_rollouts(model, validation, limits)
 
     counts_before = {
         key: float(value) for key, value in model.state_dict().items() if key.endswith(".count")
