@@ -1,5 +1,5 @@
 method: dmo
-num_envs: 256
+num_envs: 1024
 sim_backend: mjlab_warp
 sim_device: cuda:0
 learner_device: cuda:0
@@ -28,15 +28,15 @@ wm_loss_weights:
   tip_force: 0.5
   forbidden_contact: 1.0
 replay_capacity: 512
-warmup_steps: 4096
-normalizer_freeze_steps: 16384
+warmup_steps: 16384
+normalizer_freeze_steps: 65536
 warmup_action_limit: 0.35
-exploration_std: 0.12
+exploration_std: 0.12 
 exploration_rho: 0.94
-wm_batch_size: 256
+wm_batch_size: 1024
 wm_batches: 4
 wm_horizon: 4
-actor_batch_size: 128
+actor_batch_size: 512
 horizon: 16
 max_horizon: 32
 horizon_32_after_iteration: 100
@@ -56,7 +56,7 @@ logging_backend: local
 pretrained_world_model: /results/artifacts/manual_wm_pretrain/checkpoint.pt
 jacobian_experience: /results/artifacts/experience/manual_train_64k.npz
 jacobian_labels: /results/artifacts/experience/manual_jacobian_labels.npz
-jacobian_label_batch_size: 32
+jacobian_label_batch_size: 128
 jacobian_weight: 0.05
 artifact_sha256:
   pretrained_world_model: d6f52569757756dd2957c99bb619acca22033ec5b63e49980771351d4e1a729c

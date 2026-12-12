@@ -957,8 +957,53 @@ def train(
             break
     if last_iteration > last_checkpoint_iteration:
         save_checkpoint(last_iteration)
+
+    # Preserve the final policy before evaluating it.
     save_checkpoint(last_iteration, "final_checkpoint.pt")
+
+    # Evaluate the final policy using the same selection seeds.
+    evaluation_fn = evaluate_warp if tensor_mode else evaluate
+
+    final_evaluation = evaluation_fn(
+        actor,
+        cfg,
+        seeds=(1000, 1001, 1002),
+        varied=True,
+    )
+
+    evaluation_physical_steps += sum(
+        x["physical_steps"] for x in final_evaluation
+    )
+
+    final_score = float(np.mean([
+        x["forward_distance"]
+        - 0.2 * x["fell"]
+        - 0.02 * x["forbidden_contact_steps"]
+        for x in final_evaluation
+    ]))
+
+    (run_dir / "final_evaluation.json").write_text(
+        json.dumps(
+            {
+                "score": final_score,
+                "episodes": final_evaluation,
+            },
+            indent=2,
+        ) + "\n"
+    )
+
+    if final_score > best_score:
+        best_score = final_score
+        save_checkpoint(
+            last_iteration,
+            "best_checkpoint.pt",
+        )
+
+    if checkpoint_callback is not None:
+        checkpoint_callback()
+
     if wandb_run is not None:
         wandb_run.finish()
+
     print(run_dir)
     return run_dir

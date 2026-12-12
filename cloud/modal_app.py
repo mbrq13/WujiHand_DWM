@@ -157,17 +157,56 @@ def preflight(config: str = "forward_dmo_h100_30min"):
               "critic_grad_norm": float(torch.linalg.vector_norm(torch.stack([g.norm() for g in critic_grads])))}
     print(result)
     return result
+def validate_artifacts(cfg):
+    import hashlib
 
+    volume.reload()
 
+    root = Path("/results/artifacts").resolve()
+
+    print(f"Volume contents: {list(Path('/results').iterdir())}")
+
+    for key, expected in cfg["artifact_sha256"].items():
+        path = Path(cfg[key])
+
+        print(f"Checking: {path}", flush=True)
+        print(f"Resolved: {path.resolve()}", flush=True)
+
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing artifact: {path}")
+
+        if not path.resolve().is_relative_to(root):
+            raise RuntimeError(f"Invalid artifact path: {path}")
+
+        with path.open("rb") as source:
+            actual = hashlib.file_digest(source, "sha256").hexdigest()
+
+        if actual != expected:
+            raise RuntimeError(f"Hash mismatch: {key}")
+
+        print(f"{key}: OK", flush=True)
+
+    return True
+@app.function(
+    image=image,
+    timeout=120,
+    volumes={"/results": volume},
+)
+def check_artifacts(config: str = "forward_dmo_h100_30min"):
+    from wuji_dwm.runner import load_config
+
+    cfg = load_config(config)
+    return validate_artifacts(cfg)
 @app.function(
     image=image, timeout=2100, volumes={"/results": volume}, gpu="H100",
     max_containers=1, secrets=wandb_secrets
 )
 def train(config: str = "forward_dwm_probe", seed: int = 42, resume: str | None = None):
+    import hashlib
     import json
     import torch
     import numpy as np
-
+    from wuji_dwm.env import EnvConfig
     from wuji_dwm.models import DYNAMICS_VERSION
     from wuji_dwm.runner import artifact_hashes, load_config
     from wuji_dwm.runner import train as run_training
@@ -181,14 +220,7 @@ def train(config: str = "forward_dwm_probe", seed: int = 42, resume: str | None 
         if cfg.get("max_runtime_seconds", 0) > 1650:
             raise RuntimeError("training runtime exceeds the 1650-second budget")
         hashes = artifact_hashes(cfg)
-        for key in ("pretrained_world_model", "jacobian_experience", "jacobian_labels"):
-            path = Path(cfg[key])
-            if not path.is_file() or not path.resolve().is_relative_to(Path("/results/artifacts")):
-                raise FileNotFoundError(f"missing uploaded artifact: {path}")
-            with path.open("rb") as source:
-                digest = hashlib.file_digest(source, "sha256").hexdigest()
-            if digest != cfg.get("artifact_sha256", {}).get(key):
-                raise RuntimeError(f"uploaded artifact hash mismatch: {path}")
+        validate_artifacts(cfg)
         pretrained = torch.load(cfg["pretrained_world_model"], map_location="cpu", weights_only=False)
         if (pretrained.get("dynamics_version"), pretrained.get("stance_sha256"), pretrained.get("mjcf_sha256")) != (
             DYNAMICS_VERSION, hashes["stance_sha256"], hashes["mjcf_sha256"]

@@ -369,6 +369,13 @@ class DmoTrainer:
         b.critic_optimizer.zero_grad(set_to_none=True)
         critic_loss.backward()
         critic_grad = nn.utils.clip_grad_norm_(b.critic.parameters(), b.grad_clip)
+        if not bool(
+            torch.isfinite(critic_loss)
+            & torch.isfinite(critic_grad)
+        ):
+            raise FloatingPointError(
+                "DMO critic gradient or loss is non-finite"
+            )
         b.critic_optimizer.step()
         if state.device.type == "cuda":
             torch.cuda.synchronize(state.device)
@@ -384,7 +391,9 @@ class DmoTrainer:
             "physical_horizon_return_mean": float(horizon_return),
             "critic_bootstrap_mean": float(bootstrap.detach().mean()),
             "physical_update_direction": 1,
-            "physical_update_accepted": True,
+            "physical_update_accepted": None,
+            "physical_update_verified": False,
+            "actor_optimizer_step_applied": True,
             "dmo_physical_forward_seconds": physical_forward_seconds,
             "dmo_actor_backward_seconds": actor_backward_seconds,
             "dmo_critic_seconds": critic_seconds,
