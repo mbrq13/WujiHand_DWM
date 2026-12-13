@@ -60,7 +60,9 @@ def play(actor, cfg):
             if keys["reset"]:
                 obs, _ = env.reset()
                 keys["reset"] = False
-            env.command[:] = [keys["forward"], keys["lateral"], 0]
+            command = [keys["forward"], keys["lateral"], 0]
+            if not np.array_equal(env.command, command):
+                env.set_command(command)
             with torch.no_grad():
                 action = actor(torch.as_tensor(obs)[None]).squeeze(0).numpy()
             obs, _, _, done, trunc, _ = env.step(action)
@@ -158,6 +160,7 @@ def main():
     gradient.add_argument("dataset")
     gradient.add_argument("--output", required=True)
     gradient.add_argument("--samples-per-group", type=int, default=4)
+    gradient.add_argument("--critic-checkpoint")
     offline = sub.add_parser("finetune-experience")
     offline.add_argument("checkpoint")
     offline.add_argument("dataset")
@@ -182,7 +185,8 @@ def main():
                               restoration=verify_restoration(a.dataset)), indent=2))
     elif a.command == "audit-action-gradients":
         from .gradient_audit import audit
-        audit(a.checkpoint, a.dataset, a.output, samples_per_group=a.samples_per_group)
+        audit(a.checkpoint, a.dataset, a.output, samples_per_group=a.samples_per_group,
+              critic_checkpoint=a.critic_checkpoint)
         print(a.output)
     elif a.command == "finetune-experience":
         from .offline import finetune

@@ -25,6 +25,7 @@ class MotorExplorer:
         seed=0,
         amplitude_range=(0.015, 0.12),
         policy_fraction=0.25,
+        center_on_policy=False,
     ):
         if not 0 <= policy_fraction <= 1:
             raise ValueError("policy_fraction must lie in [0, 1]")
@@ -36,9 +37,11 @@ class MotorExplorer:
         self.limits = torch.as_tensor(limits, device=device, dtype=torch.float32)
         self.generator = torch.Generator(device=device).manual_seed(seed)
         self.amplitude_range, self.policy_fraction = (low, high), policy_fraction
+        self.center_on_policy = center_on_policy
         self.episode = torch.full((n,), -1, device=device, dtype=torch.long)
         self.age = torch.zeros(n, device=device)
         self.noise = torch.zeros(n, 20, device=device)
+        self.previous_excursion = torch.zeros_like(self.noise)
         self.mode = torch.zeros(n, dtype=torch.long, device=device)
         self.signal = self.mode.clone()
         self.mask = torch.zeros(n, 20, dtype=torch.bool, device=device)
@@ -59,6 +62,7 @@ class MotorExplorer:
         self.episode[ids] += 1
         self.age[ids] = 0
         self.noise[ids] = 0
+        self.previous_excursion[ids] = 0
         # Balanced assignments initially, independently permuted fingers and joints.
         self.mode[ids] = (ids + self.episode[ids]) % len(self.MODES)
         self.signal[ids] = (ids // len(self.MODES) + self.episode[ids]) % len(self.SIGNALS)
@@ -101,7 +105,14 @@ class MotorExplorer:
         signal = torch.where((self.signal == 3)[:, None], self.noise.tanh(), signal)
         # Start continuously from the actual reset target, then ramp the envelope.
         envelope = (t / 0.3).clamp(0, 1)
-        desired = self.nominal + self.amplitude * envelope * signal * self.mask
+        excursion = self.amplitude * envelope * signal * self.mask
+        if self.center_on_policy and actor_action is not None and not warmup:
+            increment = excursion - self.previous_excursion
+            actor_increment = self.cfg.action_scale * torch.tanh(actor_action)
+            desired = state[:, layout.target] + actor_increment + increment
+        else:
+            desired = self.nominal + excursion
+        self.previous_excursion.copy_(excursion)
         desired = desired.clamp(self.limits[:, 0], self.limits[:, 1])
         # Invert target += scale*tanh(action), respecting the ordinary action limit.
         limit = math.tanh(self.cfg.action_limit)
@@ -124,6 +135,7 @@ class MotorExplorer:
             "frequency",
             "phase",
             "policy_lane",
+            "previous_excursion",
         )
         return {
             **{name: getattr(self, name).clone() for name in names},

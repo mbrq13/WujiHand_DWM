@@ -93,3 +93,27 @@ def test_managed_resume_releases_the_checkpoint_mapping(tmp_path):
     train(cfg, seed=11, result_root=tmp_path, resume="managed", training_deadline=60,
           stop_requested=should_stop)
     assert json.loads((run / "segment.json").read_text())["reason"] == "stop_requested"
+
+
+def test_failed_cpu_audit_journals_actor_rollback_without_serializing_replay(tmp_path):
+    cfg = load_config("smoke")
+    cfg.update(max_iterations=3, max_physical_steps=1000, evaluation_interval=100,
+               cpu_audit_interval=1)
+    cfg["env"]["episode_seconds"] = 0.04
+    calls = []
+
+    def audit(checkpoint):
+        calls.append(checkpoint)
+        report = (tmp_path / "managed" / checkpoint).with_suffix(".json")
+        report.write_text(json.dumps({"passed": len(calls) == 1,
+                                      "score": 0.1 if len(calls) == 1 else -1001.0}))
+        return str(len(calls))
+
+    run = train(cfg, seed=11, result_root=tmp_path, run_name="managed",
+                training_deadline=60, audit_checkpoint=audit)
+    state = json.loads((run / "cpu_audit_state.json").read_text())
+    event = state["rollback_history"][0]
+    assert event["restore"] == calls[0]
+    timings = [json.loads(line) for line in (run / "infrastructure_timings.jsonl").read_text().splitlines()]
+    assert not any(row.get("includes_replay") and row["iteration"] == event["iteration"]
+                   for row in timings)

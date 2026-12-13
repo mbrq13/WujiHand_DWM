@@ -194,6 +194,9 @@ class BpttTrainer:
         lam=0.95,
         lr=2e-4,
         grad_clip=1.0,
+        reward_config=None,
+        bootstrap_weight=1.0,
+        audit_actor_gradients=False,
     ):
         self.actor, self.critic, self.dynamics = actor, critic, dynamics
         self.layout, self.nominal_tip = layout, nominal_tip
@@ -203,6 +206,9 @@ class BpttTrainer:
         self.task, self.version = task, version
         self.lift_weight, self.progress_weight, self.yaw_weight = lift_weight, progress_weight, yaw_weight
         self.effort_gain, self.effort_limit = effort_gain, effort_limit
+        self.reward_config = reward_config
+        self.bootstrap_weight = bootstrap_weight
+        self.audit_actor_gradients = audit_actor_gradients
         self.horizon, self.gamma, self.lam, self.grad_clip = horizon, gamma, lam, grad_clip
         self.actor_optimizer = torch.optim.Adam(actor.parameters(), lr=lr)
         self.critic_optimizer = torch.optim.Adam(critic.parameters(), lr=lr)
@@ -233,8 +239,11 @@ class BpttTrainer:
                 yaw_weight=self.yaw_weight,
                 effort_gain=self.effort_gain,
                 effort_limit=self.effort_limit, dt=self.dynamics.dt, action_limit=self.dynamics.action_limit,
+                reward_config=self.reward_config,
             )
-            done = termination_probability(next_state, self.layout, self.control_offset)
+            done = termination_probability(
+                next_state, self.layout, self.control_offset, self.reward_config
+            )
             ret = ret + self.gamma**t * survival * r
             survival = survival * (1 - done)
             states.append(state.detach())
@@ -243,8 +252,9 @@ class BpttTrainer:
             frame = actor_frame(next_state, self.layout, self.nominal_q)
             obs = torch.cat([obs[..., frame.shape[-1] :], frame], -1)
             state = next_state
-        ret = ret + self.gamma**self.horizon * survival * self.critic(state)
-        actor_loss = -ret.mean()
+        bootstrap = self.gamma**self.horizon * survival * self.critic(state)
+        gradient_metrics = self.actor_gradient_split(ret, bootstrap)
+        actor_loss = -(ret + self.bootstrap_weight * bootstrap).mean()
         self.actor_optimizer.zero_grad(set_to_none=True)
         actor_loss.backward()
         grad = nn.utils.clip_grad_norm_(self.actor.parameters(), self.grad_clip)
@@ -269,10 +279,26 @@ class BpttTrainer:
         nn.utils.clip_grad_norm_(self.critic.parameters(), self.grad_clip)
         self.critic_optimizer.step()
         return dict(
+            **gradient_metrics,
             actor_loss=float(actor_loss.detach()),
             critic_loss=float(critic_loss.detach()),
             actor_grad_norm=float(grad),
             imagined_transitions=initial_state.shape[0] * self.horizon,
+        )
+
+    def actor_gradient_split(self, immediate, bootstrap):
+        if not self.audit_actor_gradients:
+            return {}
+        parameters = tuple(self.actor.parameters())
+        grad_return = torch.autograd.grad(immediate.mean(), parameters, retain_graph=True)
+        grad_bootstrap = torch.autograd.grad(bootstrap.mean(), parameters, retain_graph=True)
+        r = torch.cat([grad.flatten() for grad in grad_return])
+        b = torch.cat([grad.flatten() for grad in grad_bootstrap])
+        r_norm, b_norm = r.norm(), b.norm()
+        return dict(
+            actor_return_grad_norm=float(r_norm),
+            actor_bootstrap_grad_norm=float(b_norm),
+            actor_return_bootstrap_cosine=float(r.dot(b) / (r_norm * b_norm).clamp(min=1e-12)),
         )
 
 
@@ -299,7 +325,14 @@ class DmoTrainer:
             raise ValueError("warp_progress requires MuJoCo Warp")
         self.probe_protocol, self.env_config = probe_protocol, env_config
         self._nominal_probe_cache = None
-        self.progress_probe = None
+        self.warp_verifier = None
+        if probe_protocol == "warp_progress":
+            from .warp_probe import WarpPolicyVerifier
+
+            self.warp_verifier = WarpPolicyVerifier(
+                bptt.actor, env_config, sim_device, probe_scales, probe_graph, probe_steps,
+                tuple(probe_anchors), probe_combined,
+            )
         self.probe_scales, self.probe_graph = probe_scales, probe_graph
         self.probe_steps, self.probe_anchors = probe_steps, probe_anchors
         self.probe_combined = probe_combined
@@ -399,8 +432,11 @@ class DmoTrainer:
         count = state.shape[0]
         alive = torch.ones(count, device=state.device)
         actor_return = torch.zeros_like(alive)
+        timeout_bootstrap = torch.zeros_like(alive)
         states, next_states, rewards, terminations, truncations, masks = [], [], [], [], [], []
         disagreement = torch.zeros((), device=state.device)
+        base_velocity_error = torch.zeros_like(disagreement)
+        base_velocity = slice(b.layout.qvel.start, b.layout.qvel.start + 3)
         physical_forward_seconds = 0.0
         for t in range(b.horizon):
             mask = alive
@@ -416,12 +452,15 @@ class DmoTrainer:
                 lift_weight=b.lift_weight, progress_weight=b.progress_weight,
                 yaw_weight=b.yaw_weight, effort_gain=b.effort_gain,
                 effort_limit=b.effort_limit, dt=b.dynamics.dt, action_limit=b.dynamics.action_limit,
+                reward_config=b.reward_config,
             )
             differentiable_reward = real_reward.detach() + surrogate - surrogate.detach()
             actor_return = actor_return + (b.gamma ** t) * mask * differentiable_reward
             # A time limit has a valid physical successor for bootstrap; a fall does not.
             time_limit = truncated & ~terminated
-            actor_return = actor_return + (b.gamma ** (t + 1)) * mask * time_limit.float() * b.critic(swapped)
+            timeout_bootstrap = timeout_bootstrap + (
+                b.gamma ** (t + 1) * mask * time_limit * b.critic(swapped)
+            )
             states.append(state.detach())
             next_states.append(physical_next.detach())
             rewards.append(real_reward.detach())
@@ -431,14 +470,18 @@ class DmoTrainer:
             disagreement = disagreement + mask.dot(
                 (predicted[..., b.layout.qvel] - physical_next[..., b.layout.qvel]).square().mean(-1).sqrt().detach()
             )
+            base_velocity_error = base_velocity_error + mask.dot(
+                (predicted[..., base_velocity] - physical_next[..., base_velocity]).norm(dim=-1).detach()
+            )
             alive = mask * (~(terminated | truncated)).float()
             state = torch.where(alive[:, None].bool(), swapped, swapped.detach())
             frame = actor_frame(state, b.layout, b.nominal_q)
             obs = torch.cat((obs[..., frame.shape[-1]:], frame), dim=-1)
             obs = torch.where(alive[:, None].bool(), obs, obs.detach())
         horizon_return = actor_return.detach().mean()
-        bootstrap = (b.gamma ** b.horizon) * alive * b.critic(state)
-        actor_loss = -(actor_return + bootstrap).mean()
+        bootstrap = timeout_bootstrap + (b.gamma ** b.horizon) * alive * b.critic(state)
+        gradient_metrics = b.actor_gradient_split(actor_return, bootstrap)
+        actor_loss = -(actor_return + b.bootstrap_weight * bootstrap).mean()
         b.actor_optimizer.zero_grad(set_to_none=True)
         backward_start = time.monotonic()
         actor_loss.backward()
@@ -452,45 +495,7 @@ class DmoTrainer:
         verification = dict(physical_update_verified=False, physical_update_accepted=None,
                             policy_verification_interactions=0)
         if warp_probe:
-            from .warp_probe import WarpProgressProbe
-
-            if self.progress_probe is None:
-                self.progress_probe = WarpProgressProbe(
-                    b.actor, self.env_config, env.device, self.probe_scales, self.probe_graph,
-                    self.probe_steps, self.probe_anchors, self.probe_combined,
-                )
-            probe_start = time.monotonic()
-            proposed = b.actor.state_dict()
-            comparisons = self.progress_probe.compare(prior_actor, proposed)
-            baseline = comparisons[0]
-            valid = [trial for trial in comparisons if math.isfinite(trial["distance_m"])
-                     and not trial["fell"] and not trial["forbidden_steps"]]
-            best = max(valid, key=lambda trial: trial["distance_m"], default=baseline)
-            accepted = best["scale"] > 0 and (
-                baseline["fell"] or baseline["forbidden_steps"]
-                or not math.isfinite(baseline["distance_m"])
-                or best["distance_m"] > baseline["distance_m"] + max(2e-5, 2e-7 * self.progress_probe.steps)
-            )
-            if not accepted:
-                b.actor.load_state_dict(prior_actor)
-                b.actor_optimizer.load_state_dict(prior_optimizer)
-            elif best["scale"] < 1.0:
-                with torch.no_grad():
-                    for name, param in b.actor.named_parameters():
-                        param.copy_(torch.lerp(prior_actor[name], param, best["scale"]))
-            verification.update(
-                physical_update_verified=True, physical_update_accepted=accepted,
-                probe_forward_distance_before=baseline["distance_m"],
-                probe_forward_distance_candidate=best["distance_m"],
-                probe_forbidden_steps_before=baseline["forbidden_steps"],
-                probe_forbidden_steps_candidate=best["forbidden_steps"],
-                probe_candidates=comparisons,
-                probe_selected_scale=best["scale"] if accepted else 0.,
-                probe_horizon_control_steps=self.progress_probe.steps,
-                probe_anchors=self.progress_probe.anchor_count,
-                policy_verification_interactions=self.progress_probe.steps * len(comparisons) * self.progress_probe.anchor_count,
-                policy_verification_seconds=time.monotonic() - probe_start,
-            )
+            verification.update(self.warp_verifier.verify(prior_actor, prior_optimizer, b.actor_optimizer))
         elif probe:
             probe_start = time.monotonic()
             candidate = self._vector_probe(initial_state.detach(), initial_obs.detach(), warmstart, steps)
@@ -555,8 +560,10 @@ class DmoTrainer:
             "physical_gradient_transitions": count * b.horizon,
             "physical_gradient_falls": int((terminated & masks.bool()).sum()),
             "wm_physical_velocity_rmse": float(disagreement / masks.sum().clamp(min=1)),
+            "wm_physical_base_velocity_error_m_s": float(base_velocity_error / masks.sum().clamp(min=1)),
             "physical_horizon_return_mean": float(horizon_return),
             "critic_bootstrap_mean": float(bootstrap.detach().mean()),
+            **gradient_metrics,
             "physical_update_direction": 1,
             **verification,
             "actor_optimizer_step_applied": verification["physical_update_accepted"] is not False,
@@ -565,7 +572,7 @@ class DmoTrainer:
             "dmo_critic_seconds": critic_seconds,
         }
 
-    def _restore(self, env, state, obs):
+    def _restore(self, env, state, obs, warmstart=None, steps=None):
         import mujoco
         import numpy as np
 
@@ -574,6 +581,8 @@ class DmoTrainer:
         mujoco.mj_resetData(env.model, env.data)
         env.data.qpos[:] = values[L.qpos]
         env.data.qvel[:] = values[L.qvel]
+        if warmstart is not None:
+            env.data.qacc_warmstart[:] = warmstart.detach().cpu().numpy()
         env.target = values[L.target].astype(float).copy()
         env.filtered = values[L.filtered].astype(float).copy()
         env.delay = values[L.delay].reshape(env.cfg.delay_steps + 1, 20).astype(float).copy()
@@ -589,18 +598,23 @@ class DmoTrainer:
         env.data.ctrl[:] = env.filtered
         mujoco.mj_forward(env.model, env.data)
         env.history = np.asarray(obs.detach().cpu()).reshape(env.cfg.history, 49).copy()
-        env.steps = 0
+        env.steps = int(steps) if steps is not None else 0
+        env.data.time = env.steps * env.cfg.control_dt
 
-    def _closed_loop(self, initial_state, initial_obs, steps=16, random_perturbation=False):
+    def _closed_loop(self, initial_state, initial_obs, steps=16, random_perturbation=False,
+                     warmstart=None, episode_steps=None):
         import mujoco
         import numpy as np
 
         count = min(len(initial_state), len(self.envs))
         scores, distances, falls = [], [], []
+        interactions, invalid = 0, 0
         rng = np.random.default_rng(9017)
         for i in range(count):
             env = self.envs[i]
-            self._restore(env, initial_state[i], initial_obs[i])
+            self._restore(env, initial_state[i], initial_obs[i],
+                          warmstart[i] if warmstart is not None else None,
+                          episode_steps[i] if episode_steps is not None else None)
             first = env.data.qpos[:3].copy()
             forward = np.empty(3)
             mujoco.mju_rotVecQuat(forward, np.array([1.0, 0.0, 0.0]), env._control_quat())
@@ -614,7 +628,9 @@ class DmoTrainer:
                     action = self.bptt.actor(torch.as_tensor(obs, device=initial_state.device)[None]).squeeze(0).cpu().numpy()
                 if random_perturbation:
                     action = np.clip(action + rng.normal(0, 0.1, 20), -1, 1)
-                obs, _, r, done, truncated, _ = env.step(action)
+                obs, _, r, done, truncated, info = env.step(action, audit_substeps=True)
+                interactions += 1
+                invalid += int(info["forbidden_substeps"] > 0 or info["palm_contact"] or env._contact()[2])
                 total += r
                 if done or truncated:
                     fallen = done
@@ -622,7 +638,8 @@ class DmoTrainer:
             scores.append(total)
             distances.append(float(np.dot(env.data.qpos[:3] - first, forward)))
             falls.append(fallen)
-        return {"return": float(np.mean(scores)), "distance_m": float(np.mean(distances)), "falls": int(sum(falls))}
+        return {"return": float(np.mean(scores)), "distance_m": float(np.mean(distances)),
+                "falls": int(sum(falls)), "interactions": interactions, "forbidden": invalid}
 
     def update(self, initial_state, initial_obs, limits, probe=False, warmstart=None, steps=None):
         if self.vector is not None:
@@ -637,33 +654,41 @@ class DmoTrainer:
         physical = self.envs[:count]
         state = initial_state[:count].detach()
         obs = initial_obs[:count].detach()
-        before = self._closed_loop(state, obs) if probe else None
-        random_baseline = self._closed_loop(state, obs, random_perturbation=True) if probe else None
+        probe_state = dict(warmstart=warmstart, episode_steps=steps)
+        before = self._closed_loop(state, obs, **probe_state) if probe else None
+        random_baseline = self._closed_loop(state, obs, random_perturbation=True, **probe_state) if probe else None
         prior_actor = copy.deepcopy(b.actor.state_dict()) if probe else None
         prior_optimizer = copy.deepcopy(b.actor_optimizer.state_dict()) if probe else None
-        for e, s, o in zip(physical, state, obs):
-            self._restore(e, s, o)
+        for i, (e, s, o) in enumerate(zip(physical, state, obs)):
+            self._restore(e, s, o, warmstart[i] if warmstart is not None else None,
+                          steps[i] if steps is not None else None)
         b.dynamics.eval().requires_grad_(False)
         b.critic.eval().requires_grad_(False)
         alive = torch.ones(count, device=device)
         actor_return = torch.zeros(count, device=device)
-        physical_states, physical_rewards, physical_dones = [], [], []
+        timeout_bootstrap = torch.zeros_like(actor_return)
+        physical_states, physical_next_states, physical_rewards = [], [], []
+        physical_terminations, physical_truncations, masks = [], [], []
         disagreement = []
+        physical_interactions = 0
         for t in range(b.horizon):
             action = b.actor(obs)
             next_physical = []
             reward_physical = []
-            done_physical = []
+            terminated_physical, truncated_physical = [], []
             for i, env in enumerate(physical):
                 if alive[i].item() == 0:
                     next_physical.append(state[i].detach().cpu().numpy())
                     reward_physical.append(0.0)
-                    done_physical.append(True)
+                    terminated_physical.append(True)
+                    truncated_physical.append(False)
                     continue
                 _, ns, r, done, truncated, _ = env.step(action[i].detach().cpu().numpy())
+                physical_interactions += 1
                 next_physical.append(ns)
                 reward_physical.append(r)
-                done_physical.append(done or truncated)
+                terminated_physical.append(done)
+                truncated_physical.append(truncated)
             physical_next = torch.as_tensor(np.stack(next_physical), device=device)
             predicted_next = b.dynamics(state, action, limits)
             swapped_next = physical_next + predicted_next - predicted_next.detach()
@@ -673,16 +698,25 @@ class DmoTrainer:
                 lift_weight=b.lift_weight, progress_weight=b.progress_weight,
                 yaw_weight=b.yaw_weight, effort_gain=b.effort_gain,
                 effort_limit=b.effort_limit, dt=b.dynamics.dt, action_limit=b.dynamics.action_limit,
+                reward_config=b.reward_config,
             )
             real_reward = torch.as_tensor(reward_physical, dtype=state.dtype, device=device)
             differentiable_reward = real_reward + surrogate_reward - surrogate_reward.detach()
             actor_return = actor_return + (b.gamma ** t) * alive * differentiable_reward
+            terminal = torch.as_tensor(terminated_physical, device=device)
+            timeout = torch.as_tensor(truncated_physical, device=device)
+            timeout_bootstrap = timeout_bootstrap + (
+                b.gamma ** (t + 1) * alive * (timeout & ~terminal) * b.critic(swapped_next)
+            )
             physical_states.append(state.detach())
+            physical_next_states.append(physical_next)
             physical_rewards.append(real_reward)
-            done_tensor = torch.as_tensor(done_physical, dtype=state.dtype, device=device)
-            physical_dones.append(done_tensor)
+            physical_terminations.append(terminal)
+            physical_truncations.append(timeout)
+            masks.append(alive)
+            done_tensor = terminal | timeout
             disagreement.append(float((predicted_next[..., b.layout.qvel] - physical_next[..., b.layout.qvel]).square().mean().sqrt().detach()))
-            alive = alive * (1 - done_tensor)
+            alive = alive * ~done_tensor
             # A terminated row contributes no later reward and carries no graph
             # into a subsequent physical reset or actor observation.
             state = torch.where(done_tensor[:, None].bool(), swapped_next.detach(), swapped_next)
@@ -692,8 +726,9 @@ class DmoTrainer:
             if not alive.any():
                 break
         physical_horizon_return = actor_return.detach().mean()
-        critic_bootstrap = (b.gamma ** len(physical_rewards)) * alive * b.critic(state)
-        actor_return = actor_return + critic_bootstrap
+        critic_bootstrap = timeout_bootstrap + (b.gamma ** len(physical_rewards)) * alive * b.critic(state)
+        gradient_metrics = b.actor_gradient_split(actor_return, critic_bootstrap)
+        actor_return = actor_return + b.bootstrap_weight * critic_bootstrap
         actor_loss = -actor_return.mean()
         b.actor_optimizer.zero_grad(set_to_none=True)
         actor_loss.backward()
@@ -702,7 +737,7 @@ class DmoTrainer:
             raise FloatingPointError("DMO gradient is non-finite")
         b.actor_optimizer.step()
         if probe:
-            forward_candidate = self._closed_loop(initial_state[:count], initial_obs[:count])
+            forward_candidate = self._closed_loop(initial_state[:count], initial_obs[:count], **probe_state)
             forward_actor = copy.deepcopy(b.actor.state_dict())
             forward_optimizer = copy.deepcopy(b.actor_optimizer.state_dict())
             b.actor.load_state_dict(prior_actor)
@@ -711,7 +746,7 @@ class DmoTrainer:
                 if parameter.grad is not None:
                     parameter.grad.neg_()
             b.actor_optimizer.step()
-            reverse_candidate = self._closed_loop(initial_state[:count], initial_obs[:count])
+            reverse_candidate = self._closed_loop(initial_state[:count], initial_obs[:count], **probe_state)
             for parameter in b.actor.parameters():
                 if parameter.grad is not None:
                     parameter.grad.neg_()
@@ -723,6 +758,7 @@ class DmoTrainer:
             eligible = [
                 (direction, result) for direction, result in candidates
                 if result["falls"] <= before["falls"]
+                and result["forbidden"] <= before["forbidden"]
                 and result["return"] >= before["return"] - 0.0005
                 and result["distance_m"] >= before["distance_m"] - 0.0001
             ]
@@ -738,13 +774,15 @@ class DmoTrainer:
         b.critic.train().requires_grad_(True)
         states = torch.stack(physical_states)
         rewards = torch.stack(physical_rewards)
-        dones = torch.stack(physical_dones)
+        terminations = torch.stack(physical_terminations)
+        truncations = torch.stack(physical_truncations)
+        masks = torch.stack(masks)
         with torch.no_grad():
-            targets = gae_returns(
-                b.critic(states), b.critic(state.detach()), rewards, dones,
-                b.gamma, b.lam,
+            targets = physical_gae_targets(
+                b.critic(states), b.critic(torch.stack(physical_next_states)),
+                rewards, terminations, truncations, b.gamma, b.lam,
             )
-        critic_loss = (b.critic(states) - targets).square().mean()
+        critic_loss = ((b.critic(states) - targets).square() * masks).sum() / masks.sum().clamp(min=1)
         b.critic_optimizer.zero_grad(set_to_none=True)
         critic_loss.backward()
         nn.utils.clip_grad_norm_(b.critic.parameters(), b.grad_clip)
@@ -753,11 +791,12 @@ class DmoTrainer:
             "actor_loss": float(actor_loss.detach()),
             "critic_loss": float(critic_loss.detach()),
             "actor_grad_norm": float(grad.detach()),
-            "physical_gradient_transitions": count * len(physical_rewards),
-            "physical_gradient_falls": int(dones[-1].sum().item()),
+            "physical_gradient_transitions": physical_interactions,
+            "physical_gradient_falls": int((terminations & masks.bool()).sum()),
             "wm_physical_velocity_rmse": float(np.mean(disagreement)),
             "physical_horizon_return_mean": float(physical_horizon_return),
             "critic_bootstrap_mean": float(critic_bootstrap.detach().mean()),
+            **gradient_metrics,
         }
         if probe:
             result["closed_loop_before"] = before
@@ -767,6 +806,9 @@ class DmoTrainer:
             result["closed_loop_reverse_candidate"] = reverse_candidate
             result["physical_update_direction"] = chosen_direction
             result["physical_update_accepted"] = chosen_direction != 0
+            result["policy_verification_interactions"] = sum(
+                trial["interactions"] for trial in (before, random_baseline, forward_candidate, reverse_candidate)
+            )
         return result
 
 

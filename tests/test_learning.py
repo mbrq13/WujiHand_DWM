@@ -362,6 +362,28 @@ def test_v2_airborne_direction_penalty_does_not_need_prior_contact():
     assert terms["lift"].item() == 0
 
 
+def test_lift_requires_support_since_wrap_and_decays_without_motion(monkeypatch):
+    env = WujiEnv(EnvConfig(reward="v2", footprint_weight=-60, direction_weight=0))
+    tips = env._tip_v()
+    load = np.zeros(5)
+    speed_step = np.zeros_like(tips)
+    speed_step[2, 2] = 0.02
+    monkeypatch.setattr(env, "_contact_details", lambda: ((load > 0).astype(float), load, False, False))
+    action = np.zeros(20)
+
+    def lift(old_tips):
+        return env._reward(action, old_tips)[1]["lift"]
+
+    assert lift(tips - speed_step) == 0
+    load[2] = 0.15
+    assert lift(tips - speed_step) == 0
+    load[2] = 0
+    assert lift(tips - speed_step) > 0
+    env.phase = 2 * np.pi - 0.001
+    assert lift(tips - speed_step) == 0
+    assert env.had_contact[2] == 0
+
+
 def test_imagined_reward_uses_physical_forbidden_contacts_and_progress():
     env = WujiEnv(EnvConfig(progress_weight=1.0))
     layout = StateLayout()

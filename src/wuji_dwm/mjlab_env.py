@@ -16,7 +16,7 @@ import warp as wp
 
 from mjlab.sim.sim import MujocoCfg, Simulation, SimulationCfg
 
-from .env import MODEL, EnvConfig, WujiEnv
+from .env import MODEL, EnvConfig, WujiEnv, scale_reward_terms
 from .models import qmul
 
 
@@ -405,8 +405,8 @@ class MjlabVectorEnv:
             / (speed.clamp(min=1e-8) * 0.1)
         ) * (speed >= 0.02)
         yaw = self.cfg.yaw_weight * torch.exp(-((local_w[:, 2] - self.command[:, 2]) ** 2) / 0.225**2)
-        footprint = -30 * torch.sum(
-            (tips - self.nominal_tips) ** 2 * torch.tensor([0.25, 1.0, 1.0], device=self.device),
+        footprint = self.cfg.footprint_weight * torch.sum(
+            (tips - self.nominal_tips) ** 2 * tips.new_tensor(self.cfg.footprint_axes),
             dim=(1, 2),
         )
         qj = qpos[:, self.qidx]
@@ -466,11 +466,12 @@ class MjlabVectorEnv:
             direction = torch.sum(
                 tip_v[:, :, :2] * self.command[:, None, :2], dim=-1
             ) / torch.clamp(speed[:, None], min=1e-8)
-            components["direction"] = -0.5 * torch.sum(
+            components["direction"] = self.cfg.direction_weight * torch.sum(
                 swing_gate * torch.clamp(-direction, min=0), dim=-1
             )
             components["vertical_velocity"] = -2 * local_v[:, 2] ** 2
             components["roll_pitch_rate"] = -0.05 * torch.sum(local_w[:, :2] ** 2, dim=-1)
+        scale_reward_terms(components, self.cfg.extra_regularization_scale, self.cfg.reward_term_scales)
         reward = self.cfg.control_dt * sum(components.values())
         return reward, components, (contact, tip_force, palm, other)
 
@@ -491,14 +492,23 @@ class MjlabVectorEnv:
         self.filtered.copy_(self.filtered + alpha * (self.delay[:, 0] - self.filtered))
         self.sim.data.ctrl.copy_(self.filtered)
 
-    def _simulate(self):
+    def _simulate(self, *, audit_substeps=False):
         with wp.ScopedStream(self._torch_stream()):
-            if self._control_graph is not None:
+            if self._control_graph is not None and not audit_substeps:
                 wp.capture_launch(self._control_graph)
                 return
+            if audit_substeps:
+                forbidden = torch.zeros(self.n, dtype=torch.int32, device=self.device)
+                falls = torch.zeros_like(forbidden, dtype=torch.bool)
             for _ in range(self.decimation):
                 self.sim.step()
+                if audit_substeps:
+                    _, _, palm, other = self._contact_details(need_force=False)
+                    forbidden += (palm > 0) | (other > 0)
+                    falls |= self._terminated(palm)
             self.sim.forward()
+            if audit_substeps:
+                return forbidden, falls
 
     def capture_control(self):
         """Record a single Warp graph for all substeps of a control transition."""
@@ -520,13 +530,18 @@ class MjlabVectorEnv:
     def _terminated(self, palm):
         qpos = self.sim.data.qpos
         down = _inverse_rotate(self._control_quat(), self._down)
-        terminated = (
-            (palm > 0)
-            | (qpos[:, 2] < 0.04)
-            | (down[:, 0].abs() > math.sin(math.radians(35)))
-            | (down[:, 1].abs() > math.sin(math.radians(30)))
-            | (~torch.isfinite(qpos).all(dim=-1))
-        )
+        if self.cfg.paper_termination:
+            attitude_lost = (
+                (down[:, 1].abs() > -down[:, 2] * math.tan(math.radians(35)))
+                | (down[:, 0].abs() > math.sin(math.radians(30)))
+            )
+        else:
+            attitude_lost = (
+                (qpos[:, 2] < 0.04)
+                | (down[:, 0].abs() > math.sin(math.radians(35)))
+                | (down[:, 1].abs() > math.sin(math.radians(30)))
+            )
+        terminated = (palm > 0) | attitude_lost | (~torch.isfinite(qpos).all(dim=-1))
         return torch.zeros_like(terminated) if self.cfg.task == "recovery" else terminated
 
     def step_progress(self, actions):
@@ -541,15 +556,19 @@ class MjlabVectorEnv:
         self._observation_step(action)
         return self._terminated(palm), (palm > 0) | (other > 0)
 
-    def step(self, actions: np.ndarray, tensor=False):
+    def step(self, actions: np.ndarray, tensor=False, *, audit_substeps=False):
         action = self._action(actions)
         old_tip = self._tip_v()
         old_joint_velocity = self.sim.data.qvel[:, 6:].clone()
         self._prepare(action)
-        self._simulate()
+        substeps = self._simulate(audit_substeps=audit_substeps)
         reward, components, contacts = self._reward(action, old_tip, old_joint_velocity)
+        if audit_substeps:
+            components["forbidden_substeps"] = substeps[0]
         self._observation_step(action)
         terminated = self._terminated(contacts[2])
+        if audit_substeps:
+            terminated |= substeps[1]
         truncated = self.steps >= round(self.cfg.episode_seconds / self.cfg.control_dt)
         obs, state = self.history.flatten(1).clone(), self._state(contacts)
         if tensor:

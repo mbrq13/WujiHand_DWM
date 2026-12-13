@@ -37,7 +37,8 @@ def read_json(path, default=None):
         return default
 
 
-def run_segment(root, name, epoch, ordinal, call_id, volume, run_training, enqueue, audit_checkpoint=None):
+def run_segment(root, name, epoch, ordinal, call_id, volume, run_training, enqueue,
+                audit_checkpoint=None, poll_audit=None):
     """Execute one segment and enqueue its successor after committing state.
 
     Only the existing H100 function writes training state. The epoch and ordinal
@@ -123,6 +124,7 @@ def run_segment(root, name, epoch, ordinal, call_id, volume, run_training, enque
         checkpoint_seconds=request["checkpoint_seconds"],
         audit_checkpoint=(lambda checkpoint: audit_checkpoint(state["run"], checkpoint))
         if audit_checkpoint is not None else None,
+        poll_audit=poll_audit,
     )
     report = read_json(directory / "run/segment.json")
     reason = report["reason"]

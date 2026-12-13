@@ -42,6 +42,13 @@ def inspect_campaign(volume, path):
     status["checkpoint"] = read_remote(volume, path + "/run/checkpoint_meta.json")
     audit = read_remote(volume, path + "/run/cpu_audit_state.json")
     if audit is not None:
+        if audit.get("pending"):
+            report_path = Path(audit["pending"]).with_suffix(".json").as_posix()
+            report = read_remote(volume, path + "/run/" + report_path)
+            if report is not None:
+                audit["inbox_result"] = {
+                    key: report[key] for key in ("checkpoint", "score", "passed") if key in report
+                }
         status["cpu_audit"] = audit
     if read_remote(volume, path + "/stop-" + request["epoch"] + ".json") is not None:
         status["stop_requested"] = True
@@ -53,6 +60,8 @@ def remote_state(modal, status):
         return status
     try:
         result = modal.FunctionCall.from_id(status["call_id"]).get(timeout=0)
+    except (modal.exception.FunctionTimeoutError, modal.exception.OutputExpiredError) as error:
+        status.update(state="failed", error_type=type(error).__name__, error=str(error))
     except (TimeoutError, modal.exception.TimeoutError):
         return status
     except (

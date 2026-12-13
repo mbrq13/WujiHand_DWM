@@ -9,6 +9,22 @@ import numpy as np
 import torch
 
 
+def contact_posture_summary(tilt_sum, non_nail, loaded, touchdowns, steps):
+    """Paper contact statistics from supplied distal-link pad axes."""
+    contact = loaded > 0
+    tilt = np.divide(tilt_sum, loaded, out=np.zeros(5, dtype=float), where=contact)
+    planted = np.divide(non_nail, loaded, out=np.zeros(5, dtype=float), where=contact)
+    return dict(
+        pad_tilt_mean_deg=[float(value) if present else None for value, present in zip(tilt, contact)],
+        mean_contact_tilt_deg=float(tilt[contact].mean()) if contact.any() else None,
+        worst_contact_tilt_deg=float(tilt[contact].max()) if contact.any() else None,
+        worst_tip_planting_fraction=float(planted[contact].min()) if contact.any() else None,
+        non_nail_five_finger_participation=bool(
+            np.all((touchdowns >= 3) & (non_nail >= 0.05 * steps))
+        ),
+    )
+
+
 def cpu_diagnostics(env):
     model, data = env.model, env.data
     force = np.zeros((model.ngeom, 3))

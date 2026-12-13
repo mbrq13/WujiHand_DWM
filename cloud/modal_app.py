@@ -272,10 +272,81 @@ def preflight(config: str = "forward_dmo_h100_30min", mode: str = "checks"):
         result = verify_restoration(cfg["historical_experience"])
         volume.commit()
         return result
-    if mode == "parity":
+    if mode == "paper_gate":
+        from wuji_dwm.cli import load_actor
+        from wuji_dwm.experience import atomic_json
+        from wuji_dwm.warp_probe import WarpProgressProbe
+
+        run = Path("/results/campaigns/wuji-compiled-v1/run")
+        incumbent, effective_cfg = load_actor(run, "cpu_best_checkpoint.pt")
+        challenger, _ = load_actor(run, "final_checkpoint.pt")
+        incumbent, challenger = incumbent.cuda(), challenger.cuda()
+        probe = WarpProgressProbe(incumbent, EnvConfig(**effective_cfg["env"]), "cuda:0",
+                                  scales=(0., 1.), audit_substeps=True)
+        result = dict(
+            trials=probe.compare(incumbent.state_dict(), challenger.state_dict()),
+            physical_interactions=2 * probe.steps,
+            source_sha256=os.environ["WUJI_SOURCE_SHA256"],
+        )
+        path = Path("/results/research/paper_gate_" + result["source_sha256"][:12] + ".json")
+        atomic_json(path, result)
+        volume.commit()
+        print(path)
+        return result
+    if mode in {"parity", "paper_audit"}:
         from wuji_dwm.research import physical_parity
 
         result = physical_parity(cfg)
+        if mode == "paper_audit":
+            from wuji_dwm.cli import load_actor
+            from wuji_dwm.runner import evaluate_warp
+            from wuji_dwm.warp_probe import WarpProgressProbe
+
+            run = Path("/results/campaigns/wuji-compiled-v1/run")
+            actor, effective_cfg = load_actor(run, "cpu_best_checkpoint.pt")
+            actor = actor.cuda().eval()
+            result["cpu_best_on_warp"] = evaluate_warp(actor, effective_cfg, seeds=(31000,))
+            result["physical_interactions"] += result["cpu_best_on_warp"][0]["physical_steps"]
+            env_cfg = EnvConfig(**effective_cfg["env"])
+            quick = WarpProgressProbe(actor, env_cfg, "cuda:0", graph=True, steps=8, anchor_steps=(0, 8))
+            eager = WarpProgressProbe(actor, env_cfg, "cuda:0", steps=8, anchor_steps=(0, 8))
+            weights = actor.state_dict()
+            result["graph_probe"] = quick.compare(weights, weights)
+            result["eager_probe"] = eager.compare(weights, weights)
+            result["physical_interactions"] += sum(
+                p.steps * p.anchor_count * len(p.scales) + p.reference_interactions + (2 * p.env.n if p.input_graph is not None else 0)
+                for p in (quick, eager)
+            )
+
+            env = MjlabVectorEnv(2, env_cfg, device="cuda:0")
+            _, state = env._outputs(tensor=True)
+            layout = StateLayout(delay_steps=env_cfg.delay_steps)
+            model = Dynamics(
+                layout, DifferentiableFingertips(env.reference.model, env.reference.tip_sites),
+                tuple(effective_cfg["model_hidden"]), reward_version=env_cfg.reward,
+                control_offset=env.reference.control_offset, geometry_features=True,
+            ).cuda().eval()
+            model.load_state_dict(torch.load(
+                run / "initial_checkpoint.pt", map_location="cpu", weights_only=False
+            )["dynamics"])
+            model.requires_grad_(False)
+            action = torch.zeros((2, 20), device="cuda", requires_grad=True)
+
+            def prediction_and_gradient():
+                predicted = model(state, action, env.limits)
+                second = model(predicted, torch.zeros_like(action), env.limits)
+                gradient = torch.autograd.grad(second[:, layout.qvel].square().sum(), action)[0]
+                return second.detach(), gradient
+
+            first = prediction_and_gradient()
+            model.compile(dynamic=False)
+            second = prediction_and_gradient()
+            result["compile"] = dict(
+                prediction_max_error=float((first[0] - second[0]).abs().max()),
+                gradient_max_error=float((first[1] - second[1]).abs().max()),
+                passed=all(torch.allclose(a, b, atol=1e-5, rtol=1e-5) for a, b in zip(first, second)),
+            )
+            result["source_sha256"] = os.environ["WUJI_SOURCE_SHA256"]
         target = Path("/results/research/parity_" + os.environ["WUJI_SOURCE_SHA256"][:12] + ".json")
         target.parent.mkdir(parents=True, exist_ok=True)
         from wuji_dwm.experience import atomic_json
@@ -529,8 +600,8 @@ def train(
         if label_metadata.get("source_count") != valid_count:
             raise RuntimeError("Jacobian labels do not match the uploaded experience")
     if campaign is not None:
-        if cfg.get("method") != "dmo":
-            raise ValueError("managed H100 training requires DMO")
+        if cfg.get("method") not in {"dmo", "dwm"}:
+            raise ValueError("managed H100 training requires DMO or DWM")
 
         def enqueue(name, request_epoch, segment):
             return (
@@ -542,6 +613,18 @@ def train(
         def audit_checkpoint(run, checkpoint):
             return check.spawn(evaluation_run=run, checkpoint=checkpoint, audit=True).object_id
 
+        def poll_audit(call_id):
+            from modal.exception import TimeoutError
+
+            try:
+                return modal.FunctionCall.from_id(call_id).get(timeout=0)
+            except TimeoutError as exc:
+                if type(exc) is TimeoutError:
+                    return None
+                return {"error": type(exc).__name__}
+            except Exception as exc:
+                return {"error": type(exc).__name__}
+
         return run_segment(
             "/results",
             campaign,
@@ -552,6 +635,7 @@ def train(
             run_training,
             enqueue,
             audit_checkpoint,
+            poll_audit,
         )
     run = run_training(
         config,

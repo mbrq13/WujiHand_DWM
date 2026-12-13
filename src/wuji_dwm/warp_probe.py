@@ -1,6 +1,8 @@
 """Batched nominal physical comparison of one Adam direction at several scales."""
 
 from dataclasses import replace
+import math
+import time
 
 import torch
 
@@ -9,7 +11,7 @@ from .mjlab_env import MjlabVectorEnv, _inverse_rotate
 
 class WarpProgressProbe:
     def __init__(self, actor, cfg, device, scales=(0., 0.25, 0.5, 1.), graph=False,
-                 steps=None, anchor_steps=(), combined=False):
+                 steps=None, anchor_steps=(), combined=False, audit_substeps=False):
         if scales[0] != 0 or sorted(set(scales)) != list(scales) or scales[-1] > 1:
             raise ValueError("probe scales must increase from zero to at most one")
         self.actor, self.scales = actor, tuple(scales)
@@ -24,6 +26,10 @@ class WarpProgressProbe:
         self.anchor_count = max(1, len(anchor_steps))
         self.anchors = None
         self.anchor_env = None
+        self.audit_substeps = audit_substeps
+        self.reference_interactions = 0
+        self.reference_seconds = 0.
+        self.warmup_interactions = 0
         n = len(scales) * self.anchor_count
         self.env = env = MjlabVectorEnv(n, cfg, seed=33000, device=str(device))
         self.weights = {
@@ -40,6 +46,8 @@ class WarpProgressProbe:
         self.position = torch.empty((n, 3), device=device)
         self.action = torch.zeros((n, 20), device=device)
         self.input_graph = self.output_graph = None
+        if audit_substeps and graph:
+            raise ValueError("substep audits use the eager controller with Warp physics graphs")
         if combined:
             env.capture_control()
         if graph:
@@ -51,6 +59,7 @@ class WarpProgressProbe:
             with torch.no_grad(), torch.cuda.stream(stream):
                 self._step()
                 self._step()
+            self.warmup_interactions = 2 * n
             torch.cuda.current_stream(env.device).wait_stream(stream)
             # Warp's already-captured physics runs between these two graphs.
             self.input_graph, self.output_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
@@ -67,13 +76,17 @@ class WarpProgressProbe:
     def _output(self):
         env = self.env
         falls, forbidden = env._progress_result(self.action)
+        if self.audit_substeps:
+            substep_forbidden, substep_falls = self.substep_status
+            forbidden |= substep_forbidden > 0
+            falls |= substep_falls
         self.forbidden.add_(self.alive & forbidden)
         self.position.copy_(torch.where(self.alive[:, None], env.sim.data.qpos[:, :3], self.position))
         self.alive.logical_and_(~falls)
 
     def _step(self):
         self._input()
-        self.env._simulate()
+        self.substep_status = self.env._simulate(audit_substeps=self.audit_substeps)
         self._output()
 
     def _graph_step(self):
@@ -83,6 +96,7 @@ class WarpProgressProbe:
 
     def _make_anchors(self, before):
         """Use full physical states and controller memory along the incumbent trajectory."""
+        start = time.monotonic()
         if self.anchor_env is None:
             self.anchor_env = MjlabVectorEnv(1, self.env.cfg, seed=33000, device=str(self.env.device))
         env = self.anchor_env
@@ -97,10 +111,14 @@ class WarpProgressProbe:
                 env.step(action, tensor=True)
         self.anchors = tuple(torch.cat(items).repeat(len(self.scales), *([1] * (items[0].ndim - 1)))
                              for items in zip(*snapshots))
+        self.reference_interactions = max(self.anchor_steps)
+        self.reference_seconds = time.monotonic() - start
 
     @torch.no_grad()
     def compare(self, before, after):
         env = self.env
+        self.reference_interactions = 0
+        self.reference_seconds = 0.
         for name, weights in self.weights.items():
             fraction = self.fraction.view(-1, *([1] * (weights.ndim - 1)))
             weights.copy_(torch.lerp(before[name], after[name], fraction))
@@ -133,3 +151,92 @@ class WarpProgressProbe:
                               (~self.alive).reshape(-1, self.anchor_count).any(-1)), dim=-1).cpu().tolist()
         return [dict(scale=scale, distance_m=distance, forbidden_steps=int(forbidden), fell=bool(fell))
                 for scale, (distance, forbidden, fell) in zip(self.scales, result)]
+
+
+class WarpPolicyVerifier:
+    """Filter a proposal, then require a complete substep-audited Warp episode."""
+
+    def __init__(self, actor, cfg, device, scales, graph, steps, anchors, combined):
+        self.actor, self.cfg, self.device = actor, cfg, device
+        self.probe_scales, self.probe_graph = scales, graph
+        self.probe_steps, self.probe_anchors, self.probe_combined = steps, anchors, combined
+        self.quick = self.full = None
+
+    def invalidate_references(self):
+        if self.quick is not None:
+            self.quick.anchors = None
+
+    @torch.no_grad()
+    def verify(self, prior_actor, prior_optimizer, optimizer):
+        probe_start = time.monotonic()
+        warmup_interactions = 0
+        if self.quick is None:
+            self.quick = WarpProgressProbe(
+                self.actor, self.cfg, self.device, self.probe_scales, self.probe_graph,
+                self.probe_steps, self.probe_anchors, self.probe_combined,
+            )
+            warmup_interactions = self.quick.warmup_interactions
+        proposed = self.actor.state_dict()
+        comparisons = self.quick.compare(prior_actor, proposed)
+        baseline = comparisons[0]
+        valid = [trial for trial in comparisons if math.isfinite(trial["distance_m"])
+                 and not trial["fell"] and not trial["forbidden_steps"]]
+        best = max(valid, key=lambda trial: trial["distance_m"], default=baseline)
+        accepted = best["scale"] > 0 and (
+            baseline["fell"] or baseline["forbidden_steps"]
+            or not math.isfinite(baseline["distance_m"])
+            or best["distance_m"] > baseline["distance_m"] + max(2e-5, 2e-7 * self.quick.steps)
+        )
+        quick_seconds = time.monotonic() - probe_start
+        full_trials = None
+        full_seconds = 0.
+        verification_steps = (
+            self.quick.steps * len(comparisons) * self.quick.anchor_count
+            + self.quick.reference_interactions
+            + warmup_interactions
+        )
+        if accepted:
+            full_start = time.monotonic()
+            if self.full is None:
+                self.full = WarpProgressProbe(
+                    self.actor, self.cfg, self.device, scales=(0., 1.), audit_substeps=True
+                )
+            candidate = dict(proposed)
+            for name, _ in self.actor.named_parameters():
+                candidate[name] = torch.lerp(prior_actor[name], proposed[name], best["scale"])
+            full_trials = self.full.compare(prior_actor, candidate)
+            incumbent, challenger = full_trials
+            accepted = (
+                not challenger["fell"] and not challenger["forbidden_steps"]
+                and math.isfinite(challenger["distance_m"])
+                and (incumbent["fell"] or incumbent["forbidden_steps"]
+                     or not math.isfinite(incumbent["distance_m"])
+                     or challenger["distance_m"] > incumbent["distance_m"] + 2e-5)
+            )
+            verification_steps += self.full.steps * len(full_trials)
+            full_seconds = time.monotonic() - full_start
+        if not accepted:
+            self.actor.load_state_dict(prior_actor)
+            optimizer.load_state_dict(prior_optimizer)
+        elif best["scale"] < 1.0:
+            with torch.no_grad():
+                for name, param in self.actor.named_parameters():
+                    param.copy_(torch.lerp(prior_actor[name], param, best["scale"]))
+        return dict(
+            physical_update_verified=True, physical_update_accepted=accepted,
+            probe_forward_distance_before=baseline["distance_m"],
+            probe_forward_distance_candidate=best["distance_m"],
+            probe_forbidden_steps_before=baseline["forbidden_steps"],
+            probe_forbidden_steps_candidate=best["forbidden_steps"],
+            probe_candidates=comparisons,
+            probe_selected_scale=best["scale"] if accepted else 0.,
+            probe_horizon_control_steps=self.quick.steps,
+            probe_anchors=self.quick.anchor_count,
+            policy_verification_interactions=verification_steps,
+            probe_reference_interactions=self.quick.reference_interactions,
+            probe_reference_seconds=self.quick.reference_seconds,
+            probe_quick_seconds=quick_seconds - self.quick.reference_seconds,
+            probe_full_episode_trials=full_trials,
+            probe_full_episode_seconds=full_seconds,
+            policy_verification_seconds=time.monotonic() - probe_start,
+        )

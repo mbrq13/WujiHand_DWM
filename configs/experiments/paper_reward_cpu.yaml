@@ -1,0 +1,42 @@
+# Reward and controller settings from Sections III–IV, on the local WUJI scene.
+method: ppo
+num_envs: 16
+sim_backend: cpu
+learner_device: cpu
+env:
+  task: omni
+  reward: v2
+  episode_seconds: 20
+  control_dt: 0.02
+  physics_dt: 0.005
+  action_scale: 0.06
+  filter_hz: 3
+  delay_steps: 1
+  footprint_weight: -30
+  footprint_axes: [0.25, 1, 1]
+  direction_weight: -0.5
+  lift_weight: 6.25
+  yaw_weight: 0.5
+  progress_weight: 0
+  extra_regularization_scale: 0
+  paper_termination: true
+  reward_term_scales:
+    palm: 0
+lift_weight_final: 0.625
+lift_decay_start_per_env: 18000
+lift_decay_duration_per_env: 36000
+yaw_start_per_env: 18000
+actor_hidden: [512, 256, 128]
+critic_hidden: [256, 128, 64]
+gamma: 0.99
+lam: 0.95
+ppo_lr: 0.001
+ppo_clip: 0.2
+ppo_entropy: 0.005
+ppo_epochs: 5
+rollout_steps: 24
+replay_capacity: 128
+max_iterations: 100
+max_physical_steps: 38400
+evaluation_interval: 25
+checkpoint_interval: 100

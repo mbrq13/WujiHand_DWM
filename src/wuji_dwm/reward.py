@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import torch
+from .env import scale_reward_terms
 from .models import StateLayout, qconj, qrot, represent
 
 
@@ -25,6 +26,7 @@ def reward(
     effort_limit=None,
     dt=0.02,
     action_limit=1.0,
+    reward_config=None,
 ):
     """Returns per-step reward and its named components in Torch."""
     L = layout
@@ -53,7 +55,11 @@ def reward(
     ) * (speed >= 0.02)
     yaw = yaw_weight * torch.exp(-((angular_v[..., 2] - command[..., 2]) ** 2) / 0.225**2)
     tilt = -gravity_v[..., :2].square().sum(-1)
-    footprint = -30 * ((tip - nominal_tip) ** 2 * tip.new_tensor([0.25, 1.0, 1.0])).sum((-1, -2))
+    footprint_weight = -30.0 if reward_config is None else reward_config.footprint_weight
+    footprint_axes = (0.25, 1.0, 1.0) if reward_config is None else reward_config.footprint_axes
+    footprint = footprint_weight * (
+        (tip - nominal_tip).square() * tip.new_tensor(footprint_axes)
+    ).sum((-1, -2))
     clearance = -10 * torch.relu(0.06 - next_state[..., L.qpos][..., 2]).square()
     smooth = -0.01 * (action - state[..., L.previous_action]).square().sum(-1)
     action_penalty = -0.001 * action.square().sum(-1)
@@ -122,25 +128,31 @@ def reward(
         direction = (tip_v[..., :2] * command[..., None, :2]).sum(-1) / speed[..., None].clamp(
             min=1e-6
         )
-        terms["direction"] = -0.5 * (swing_gate * torch.relu(-direction)).sum(-1)
+        direction_weight = -0.5 if reward_config is None else reward_config.direction_weight
+        terms["direction"] = direction_weight * (swing_gate * torch.relu(-direction)).sum(-1)
         terms["vertical_velocity"] = -2 * velocity_v[..., 2].square()
         terms["roll_pitch_rate"] = -0.05 * angular_v[..., :2].square().sum(-1)
+    if reward_config is not None:
+        scale_reward_terms(terms, reward_config.extra_regularization_scale, reward_config.reward_term_scales)
     return dt * sum(terms.values()), terms
 
 
-def termination_probability(state, layout: StateLayout, control_offset=None):
+def termination_probability(state, layout: StateLayout, control_offset=None, reward_config=None):
     L = layout
     rep = represent(state, L)
     if control_offset is None:
         gravity_v = rep[..., 1:4]
     else:
         gravity_v = qrot(qconj(control_offset).expand(*rep.shape[:-1], 4), rep[..., 1:4])
-    height = torch.sigmoid((0.04 - state[..., L.qpos][..., 2]) / 0.01)
-    roll = torch.sigmoid(
-        (gravity_v[..., 0].abs() - math.sin(math.radians(35))) / 0.03
-    )
-    pitch = torch.sigmoid(
-        (gravity_v[..., 1].abs() - math.sin(math.radians(30))) / 0.03
-    )
+    if reward_config is not None and reward_config.paper_termination:
+        height = 0.
+        roll_margin = gravity_v[..., 1].abs() + gravity_v[..., 2] * math.tan(math.radians(35))
+        pitch_margin = gravity_v[..., 0].abs() - math.sin(math.radians(30))
+    else:
+        height = torch.sigmoid((0.04 - state[..., L.qpos][..., 2]) / 0.01)
+        roll_margin = gravity_v[..., 0].abs() - math.sin(math.radians(35))
+        pitch_margin = gravity_v[..., 1].abs() - math.sin(math.radians(30))
+    roll = torch.sigmoid(roll_margin / 0.03)
+    pitch = torch.sigmoid(pitch_margin / 0.03)
     palm = state[..., L.palm_contact].squeeze(-1).clamp(0, 1)
     return 1 - (1 - height) * (1 - roll) * (1 - pitch) * (1 - palm)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import math
 import json
@@ -14,6 +14,15 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = ROOT / "outputs/assets/wuji_right_locomotion.xml"
 STANCE = ROOT / "configs/env/nominal_stance.json"
+EXTRA_REWARD_TERMS = ("tilt", "clearance", "joint_limit", "action_penalty")
+
+
+def scale_reward_terms(terms, regularization_scale, term_scales):
+    for name in EXTRA_REWARD_TERMS:
+        terms[name] = terms[name] * regularization_scale
+    for name, scale in term_scales.items():
+        if name in terms:
+            terms[name] = terms[name] * scale
 
 
 @dataclass
@@ -31,6 +40,13 @@ class EnvConfig:
     lift_weight: float = 6.25
     progress_weight: float = 0.0
     yaw_weight: float = 0.0
+    footprint_weight: float = -30.0
+    footprint_axes: tuple[float, float, float] = (0.25, 1.0, 1.0)
+    direction_weight: float = -0.5
+    extra_regularization_scale: float = 1.0
+    reward_term_scales: dict[str, float] = field(default_factory=dict)
+    paper_termination: bool = False
+    pad_axes_local: tuple[tuple[float, float, float], ...] | None = None
     history: int = 8
     domain_randomization: bool = False
     friction_range: tuple[float, float] = (0.3, 1.3)
@@ -43,6 +59,24 @@ class EnvConfig:
             raise ValueError("control_dt must be a multiple of physics_dt")
         if self.delay_steps < 0 or self.history < 1 or self.action_scale <= 0 or self.action_limit <= 0:
             raise ValueError("invalid controller memory or action bounds")
+        if len(self.footprint_axes) != 3 or any(
+            not math.isfinite(axis) or axis < 0 for axis in self.footprint_axes
+        ):
+            raise ValueError("footprint_axes must have three finite nonnegative entries")
+        valid_terms = {
+            "tracking", "progress", "yaw", "tilt", "footprint", "clearance", "smooth",
+            "action_penalty", "joint_limit", "effort", "joint_acceleration", "palm",
+            "other", "height", "lift", "direction", "vertical_velocity", "roll_pitch_rate",
+        }
+        if any(name not in valid_terms or not math.isfinite(scale)
+               for name, scale in self.reward_term_scales.items()):
+            raise ValueError("invalid reward_term_scales entry")
+        if self.pad_axes_local is not None:
+            axes = np.asarray(self.pad_axes_local)
+            if axes.shape != (5, 3) or not np.isfinite(axes).all() or np.any(
+                np.linalg.norm(axes, axis=-1) <= 1e-8
+            ):
+                raise ValueError("pad_axes_local must contain five nonzero distal-link axes")
 
 
 def quat_rotate_inverse(q: np.ndarray, v: np.ndarray) -> np.ndarray:
@@ -73,8 +107,9 @@ class WujiEnv:
         self.joint_ids = np.array([self.model.actuator_trnid[i, 0] for i in range(20)])
         self.qidx = self.model.jnt_qposadr[self.joint_ids]
         self.vidx = self.model.jnt_dofadr[self.joint_ids]
-        if len(set(self.joint_ids)) != 20 or np.any(self.qidx < 7):
-            raise ValueError("actuator-to-joint mapping is invalid")
+        if not (np.array_equal(self.qidx, np.arange(7, 27))
+                and np.array_equal(self.vidx, np.arange(6, 26))):
+            raise ValueError("actuator order must match the generalized-coordinate state layout")
         joint_limits = self.model.jnt_range[self.joint_ids]
         actuator_limits = self.model.actuator_ctrlrange[:20]
         self.limits = np.stack(
@@ -184,6 +219,12 @@ class WujiEnv:
         if self.cfg.task == "forward":
             return np.array(self.cfg.command, dtype=np.float64)
         return self.rng.uniform([0, -0.16, -0.45], [0.16, 0.16, 0.45])
+
+    def set_command(self, command):
+        self.command[:] = command
+        self.phase = 0.
+        self.lift_ema.fill(0.)
+        self.had_contact.fill(0.)
 
     def reset(self):
         mujoco.mj_resetData(self.model, self.data)
@@ -325,7 +366,9 @@ class WujiEnv:
         )
         yaw = self.cfg.yaw_weight * math.exp(-((local_w[2] - self.command[2]) ** 2) / 0.225**2)
         tilt = -np.sum(gravity[:2] ** 2)
-        footprint = -30 * np.sum((tips - self.nominal_tips) ** 2 * [0.25, 1.0, 1.0])
+        footprint = self.cfg.footprint_weight * np.sum(
+            (tips - self.nominal_tips) ** 2 * self.cfg.footprint_axes
+        )
         clearance = -(max(0.0, 0.06 - self.data.qpos[2]) ** 2) * 10
         smooth = -0.01 * np.sum((action - self.previous_action) ** 2)
         action_penalty = -0.001 * np.sum(action**2)
@@ -383,12 +426,32 @@ class WujiEnv:
                 swing_gate * self.had_contact * smoothstep
             )
             direction = np.sum(tip_v[:, :2] * self.command[None, :2], axis=-1) / max(speed, 1e-8)
-            components["direction"] = -0.5 * np.sum(swing_gate * np.maximum(-direction, 0))
+            components["direction"] = self.cfg.direction_weight * np.sum(
+                swing_gate * np.maximum(-direction, 0)
+            )
             components["vertical_velocity"] = -2 * local_v[2] ** 2
             components["roll_pitch_rate"] = -0.05 * np.sum(local_w[:2] ** 2)
+        scale_reward_terms(components, self.cfg.extra_regularization_scale, self.cfg.reward_term_scales)
         return self.cfg.control_dt * sum(components.values()), components, contact, palm
 
-    def step(self, action):
+    def _fallen(self, palm):
+        down = quat_rotate_inverse(self._control_quat(), np.array([0.0, 0.0, -1.0]))
+        if self.cfg.paper_termination:
+            attitude_lost = (
+                abs(down[1]) > -down[2] * math.tan(math.radians(35))
+                or abs(down[0]) > math.sin(math.radians(30))
+            )
+        else:
+            attitude_lost = (
+                self.data.qpos[2] < 0.04
+                or abs(down[0]) > math.sin(math.radians(35))
+                or abs(down[1]) > math.sin(math.radians(30))
+            )
+        return self.cfg.task != "recovery" and bool(
+            palm or attitude_lost or not np.all(np.isfinite(self.data.qpos))
+        )
+
+    def step(self, action, *, audit_substeps=False):
         action = np.clip(
             np.asarray(action, dtype=np.float64), -self.cfg.action_limit, self.cfg.action_limit
         )
@@ -405,8 +468,14 @@ class WujiEnv:
         alpha = 1 - math.exp(-2 * math.pi * self.cfg.filter_hz * self.cfg.control_dt)
         self.filtered += alpha * (self.delay[0] - self.filtered)
         self.data.ctrl[:] = self.filtered
+        forbidden_substeps = 0
+        fell_substep = False
         for _ in range(round(self.cfg.control_dt / self.cfg.physics_dt)):
             mujoco.mj_step(self.model, self.data)
+            if audit_substeps:
+                _, substep_palm, substep_other = self._contact()
+                forbidden_substeps += int(substep_palm or substep_other)
+                fell_substep |= self._fallen(substep_palm)
         # mj_step integrates qpos after its forward pass; refresh derived poses,
         # contacts and actuator forces for the state at this exact control step.
         mujoco.mj_forward(self.model, self.data)
@@ -416,22 +485,16 @@ class WujiEnv:
         frame = self._frame()
         self.history = np.concatenate([self.history[1:], frame[None]], axis=0)
         q = self._control_quat()
-        down = quat_rotate_inverse(q, np.array([0.0, 0.0, -1.0]))
-        terminated = bool(
-            palm
-            or self.data.qpos[2] < 0.04
-            or abs(down[0]) > math.sin(math.radians(35))
-            or abs(down[1]) > math.sin(math.radians(30))
-            or not np.all(np.isfinite(self.data.qpos))
-        )
-        if self.cfg.task == "recovery":
-            terminated = False
+        terminated = fell_substep or self._fallen(palm)
         truncated = self.steps >= round(self.cfg.episode_seconds / self.cfg.control_dt)
+        _, tip_forces, _, other = self._contact_details()
         info = dict(
             components=terms,
             contacts=contacts,
-            tip_forces_n=self._contact_details()[1],
+            tip_forces_n=tip_forces,
             palm_contact=palm,
+            other_contact=other,
+            forbidden_substeps=forbidden_substeps,
             velocity=self.data.qvel[:3].copy(),
             control_velocity=quat_rotate_inverse(q, self.data.qvel[:3]),
             position=self.data.qpos[:3].copy(),
