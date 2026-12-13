@@ -1,0 +1,66 @@
+# Paper command distribution, sampled at reset. Selection stays on the fixed forward task.
+env:
+  task: omni
+  reward: v2
+  episode_seconds: 20
+  control_dt: 0.02
+  physics_dt: 0.005
+  action_scale: 0.06
+  filter_hz: 3
+  delay_steps: 1
+  footprint_weight: -30
+  footprint_axes:
+  - 0.25
+  - 1
+  - 1
+  direction_weight: -0.5
+  lift_weight: 6.25
+  yaw_weight: 0.5
+  progress_weight: 0
+  extra_regularization_scale: 0
+  paper_termination: true
+  reward_term_scales:
+    palm: 0
+  command:
+  - 0.05
+  - 0.0
+  - 0.0
+  device_reset_rng: true
+lift_weight_final: 0.625
+lift_decay_start_per_env: 18000
+lift_decay_duration_per_env: 36000
+yaw_start_per_env: 18000
+actor_hidden:
+- 512
+- 256
+- 128
+critic_hidden:
+- 256
+- 128
+- 64
+gamma: 0.99
+lam: 0.95
+sim_backend: mjlab_warp
+sim_device: cuda:0
+learner_device: cuda:0
+num_envs: 4096
+fixed_forward_evaluation: true
+grad_clip: 1.0
+max_runtime_seconds: 21600
+cpu_audit_interval: 100
+evaluation_interval: 50
+checkpoint_interval: 100
+matmul_precision: high
+ppo_lr: 0.001
+ppo_clip: 0.2
+ppo_entropy: 0.005
+ppo_epochs: 5
+rollout_steps: 24
+method: ppo
+ppo_action_distribution: tanh_normal
+ppo_minibatches: 4
+ppo_target_kl: 0.01
+ppo_lr_min: 1.0e-05
+ppo_lr_max: 0.005
+max_iterations: 8000
+max_physical_steps: 786432000

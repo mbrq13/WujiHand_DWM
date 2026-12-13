@@ -6,11 +6,14 @@ import io
 import json
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from uuid import uuid4
 
-from .campaign import APP, TERMINAL, VOLUME, campaign_path, validate_request
+from .campaign import (
+    APP, TERMINAL, VOLUME, campaign_path, campaign_worker, settings_digest, validate_request,
+)
 
 
 def read_remote(volume, path, default=None):
@@ -90,14 +93,62 @@ def submit(modal, volume, path, args, *, prior=None):
         segment_seconds=args.segment_minutes * 60,
         checkpoint_seconds=args.checkpoint_minutes * 60,
     )
+    if prior:
+        request.update({key: prior[key] for key in ("method", "settings", "settings_sha256")
+                        if key in prior})
+    else:
+        from .runner import load_config
+
+        config_path = Path(args.config)
+        if config_path.is_absolute() and not config_path.is_file():
+            import yaml
+
+            remote_path = config_path
+            if config_path.is_relative_to("/results"):
+                remote_path = config_path.relative_to("/results")
+            settings = yaml.safe_load(b"".join(volume.read_file(remote_path.as_posix())))
+        else:
+            settings = load_config(args.config)
+        request.update(method=settings["method"], settings=settings,
+                       settings_sha256=settings_digest(settings))
     validate_request(request)
     write_remote(volume, {path + "/request.json": request}, force=prior is not None)
     submitted_at = time.time()
-    call = modal.Function.from_name(APP, "train").spawn(campaign=args.name, epoch=epoch)
+    call = modal.Function.from_name(APP, campaign_worker(request)).spawn(campaign=args.name, epoch=epoch)
     write_remote(volume, {path + f"/submission-{epoch}.json": {
         "call_id": call.object_id, "submitted_at": submitted_at,
     }})
     return dict(campaign=args.name, epoch=epoch, call_id=call.object_id, state="queued")
+
+
+def download_run(volume, path, status, destination, checkpoint):
+    checkpoint_name = (
+        "cpu_best_checkpoint.pt"
+        if checkpoint == "cpu" or (
+            checkpoint == "best" and status.get("cpu_audit", {}).get("approved")
+        )
+        else f"{checkpoint}_checkpoint.pt"
+    )
+    files = [checkpoint_name, "config.json", "metrics.jsonl", "infrastructure_timings.jsonl",
+             "cpu_audit_state.json", "checkpoint_meta.json", "segment.json"]
+    destination.mkdir(parents=True, exist_ok=True)
+    downloaded = []
+    for i, name in enumerate(files):
+        with tempfile.NamedTemporaryFile(dir=destination, delete=False) as stream:
+            staged = Path(stream.name)
+            try:
+                for chunk in volume.read_file(f"{path}/run/{name}"):
+                    stream.write(chunk)
+                stream.close()
+                staged.replace(destination / name)
+            except FileNotFoundError:
+                if i < 3:
+                    raise
+                continue
+            finally:
+                staged.unlink(missing_ok=True)
+        downloaded.append(name)
+    return {"run": str(destination), "checkpoint": checkpoint_name, "files": downloaded}
 
 
 def archive_experience(volume, name, destination, repo):
@@ -148,7 +199,8 @@ def archive_experience(volume, name, destination, repo):
 
 def add_commands(parser):
     sub = parser.add_subparsers(dest="operation", required=True)
-    for operation in ("start", "resume", "recover", "status", "stop", "evaluate", "collect", "publish"):
+    for operation in ("start", "resume", "recover", "status", "stop", "evaluate", "download",
+                      "collect", "publish"):
         command = sub.add_parser(operation)
         command.add_argument("name")
         if operation in {"start", "resume"}:
@@ -164,6 +216,9 @@ def add_commands(parser):
             command.add_argument("--watch", action="store_true")
         if operation == "evaluate":
             command.add_argument("--checkpoint", choices=("best", "final"), default="best")
+        if operation == "download":
+            command.add_argument("--checkpoint", choices=("best", "cpu", "final"), default="best")
+            command.add_argument("--output", type=Path, required=True)
         if operation == "collect":
             command.add_argument("--config", default="motor_h100_pilot")
             command.add_argument("--seed", type=int, default=24000)
@@ -235,7 +290,7 @@ def run_command(args):
             ordinal = status.get("ordinal", 0) + int(bool(status.get("next_call_id")))
             epoch = request["epoch"]
             submitted_at = time.time()
-            call = modal.Function.from_name(APP, "train").spawn(
+            call = modal.Function.from_name(APP, campaign_worker(request)).spawn(
                 campaign=args.name, epoch=epoch, ordinal=ordinal
             )
             write_remote(volume, {path + f"/submission-{epoch}.json": {
@@ -249,6 +304,8 @@ def run_command(args):
             result = modal.Function.from_name(APP, "check").remote(
                 evaluation_run=path + "/run", checkpoint=checkpoint
             )
+        elif operation == "download":
+            result = download_run(volume, path, status, args.output, args.checkpoint)
         else:
             while args.watch:
                 status = remote_state(modal, status)

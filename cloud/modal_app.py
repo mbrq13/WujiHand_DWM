@@ -95,6 +95,8 @@ def check(
         torch.set_num_threads(2)
         actor, cfg = load_actor(run, checkpoint)
         cfg["env"].update(task="forward", command=[0.05, 0.0, 0.0], episode_seconds=20.0)
+        if cfg.get("fixed_forward_evaluation"):
+            cfg["env"]["domain_randomization"] = False
         result = evaluate(actor, cfg, seeds=(31000, 31001, 31002), varied=False, detailed=True)
         if audit:
             audit_result = dict(
@@ -111,6 +113,7 @@ def check(
                 actor=actor.state_dict(),
                 config=cfg["env"],
                 actor_hidden=cfg.get("actor_hidden", [512, 256, 128]),
+                squash_limit=actor.squash_limit,
             ),
             export,
         )
@@ -504,6 +507,26 @@ def train(
     epoch: str | None = None,
     ordinal: int = 0,
 ):
+    return _train_run(config, seed, resume, campaign, epoch, ordinal)
+
+
+@app.function(
+    image=image, timeout=86400, volumes={"/results": volume}, gpu="H100!", max_containers=1,
+    retries=modal.Retries(max_retries=2, initial_delay=10), secrets=wandb_secrets,
+)
+def train_ppo(campaign: str, epoch: str, ordinal: int = 0):
+    return _train_run(None, 0, None, campaign, epoch, ordinal, expected_method="ppo")
+
+
+@app.function(
+    image=image, timeout=86400, volumes={"/results": volume}, gpu="H100!", max_containers=1,
+    retries=modal.Retries(max_retries=2, initial_delay=10), secrets=wandb_secrets,
+)
+def train_dwm(campaign: str, epoch: str, ordinal: int = 0):
+    return _train_run(None, 0, None, campaign, epoch, ordinal, expected_method="dwm")
+
+
+def _train_run(config, seed, resume, campaign, epoch, ordinal, expected_method=None):
     import json
 
     import numpy as np
@@ -514,18 +537,35 @@ def train(
     from wuji_dwm.runner import artifact_hashes, load_config
     from wuji_dwm.runner import train as run_training
 
+    frozen = None
     if campaign is not None:
-        from wuji_dwm.campaign import APP, campaign_path, read_json, run_segment
+        from wuji_dwm.campaign import APP, campaign_path, campaign_worker, read_json, run_segment, validate_request
 
         volume.reload()
         request = read_json(Path("/results") / campaign_path(campaign) / "request.json")
         if request is None or request["epoch"] != epoch:
             return {"state": "superseded", "epoch": epoch}
+        validate_request(request)
         config = request["config"]
+        frozen = request.get("settings")
+        worker = "train" if expected_method is None else f"train_{expected_method}"
+        if campaign_worker(request) != worker:
+            raise ValueError("campaign belongs to a different Modal worker")
 
-    if Path(config).is_absolute():
+    if frozen is None and Path(config).is_absolute():
         volume.reload()
-    cfg = load_config(config)
+    cfg = frozen if frozen is not None else load_config(config)
+    if expected_method is not None and cfg["method"] != expected_method:
+        raise ValueError("Modal worker and training method differ")
+    if campaign is not None and cfg["method"] in {"ppo", "dwm"}:
+        if (cfg.get("sim_backend"), cfg.get("sim_device"), cfg.get("learner_device")) != (
+            "mjlab_warp", "cuda:0", "cuda:0"
+        ):
+            raise ValueError("H100 training requires Warp and matching CUDA devices")
+        if not torch.cuda.is_available() or "H100" not in torch.cuda.get_device_name(0):
+            raise RuntimeError("CUDA H100 is unavailable")
+        if cfg.get("artifact_sha256"):
+            validate_artifacts(cfg)
     if not 0 < float(cfg.get("max_runtime_seconds", 3600)) <= 85800:
         raise ValueError("runtime must leave at least 600 seconds before Modal's 24h timeout")
     if cfg.get("method") == "collect_motor":
@@ -600,12 +640,12 @@ def train(
         if label_metadata.get("source_count") != valid_count:
             raise RuntimeError("Jacobian labels do not match the uploaded experience")
     if campaign is not None:
-        if cfg.get("method") not in {"dmo", "dwm"}:
-            raise ValueError("managed H100 training requires DMO or DWM")
+        if cfg.get("method") not in {"dmo", "dwm", "ppo"}:
+            raise ValueError("unsupported managed training method")
 
         def enqueue(name, request_epoch, segment):
             return (
-                modal.Function.from_name(APP, "train")
+                modal.Function.from_name(APP, worker)
                 .spawn(campaign=name, epoch=request_epoch, ordinal=segment)
                 .object_id
             )
@@ -634,8 +674,8 @@ def train(
             volume,
             run_training,
             enqueue,
-            audit_checkpoint,
-            poll_audit,
+            audit_checkpoint if cfg.get("cpu_audits", True) else None,
+            poll_audit if cfg.get("cpu_audits", True) else None,
         )
     run = run_training(
         config,
@@ -647,3 +687,74 @@ def train(
     )
     volume.commit()
     return run.name
+
+
+@app.function(image=image, timeout=900, volumes={"/results": volume}, gpu="H100!", max_containers=1)
+def benchmark_pipelines():
+    import json
+    from datetime import datetime, timezone
+
+    import torch
+
+    from wuji_dwm.h100_benchmark import pipeline_sweep
+    from wuji_dwm.runner import load_config
+
+    if not torch.cuda.is_available() or "H100" not in torch.cuda.get_device_name(0):
+        raise RuntimeError("CUDA H100 required")
+    volume.reload()
+    configs = [load_config(name) for name in ("h100_ppo", "h100_dwm")]
+    validate_artifacts(configs[1])
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    report_path = Path("/results/research") / f"pipeline_benchmark_{stamp}_{SOURCE_SHA256[:12]}.json"
+    report = pipeline_sweep(configs, report_path, callback=volume.commit)
+    return json.dumps(report | {"report_path": str(report_path), "source_sha256": SOURCE_SHA256})
+
+
+@app.function(image=image, timeout=420, volumes={"/results": volume})
+def smoke_pipeline_campaigns():
+    """Exercise both managed workers concurrently with three updates each."""
+    import json
+    import uuid
+
+    from wuji_dwm.campaign import campaign_path, read_json, settings_digest
+    from wuji_dwm.experience import atomic_json
+    from wuji_dwm.runner import load_config
+
+    suffix = uuid.uuid4().hex[:10]
+    volume.reload()
+    requests = {}
+    for method, worker in (("ppo", train_ppo), ("dwm", train_dwm)):
+        name = f"smoke-{method}-{suffix}"
+        settings = load_config(f"h100_{method}") | {
+            "num_envs": 128, "max_iterations": 3, "cpu_audits": False,
+        }
+        if method == "dwm":
+            settings |= {
+                "warmup_seconds_per_env": 0., "dwm_critic_warmup_updates": 1,
+                "wm_batch_size": 128, "actor_batch_size": 64,
+                "dwm_critic_batch_size": 64, "validation_datasets": [],
+            }
+        epoch = uuid.uuid4().hex
+        path = Path("/results") / campaign_path(name)
+        path.mkdir(parents=True)
+        atomic_json(path / "request.json", {
+            "epoch": epoch, "method": method, "config": f"h100_{method}", "settings": settings,
+            "settings_sha256": settings_digest(settings), "seed": 43, "duration_seconds": 180,
+            "segment_seconds": 180, "checkpoint_seconds": 60,
+        })
+        requests[method] = (name, path, epoch, worker)
+    volume.commit()
+    calls = {
+        method: worker.spawn(campaign=name, epoch=epoch)
+        for method, (name, _, epoch, worker) in requests.items()
+    }
+    results = {method: call.get(timeout=300) for method, call in calls.items()}
+    volume.reload()
+    for method, (_, path, _, _) in requests.items():
+        status = results[method]
+        saved = read_json(path / "run/config.json")
+        recorded = read_json(path / "status.json")
+        if (status["state"] != "limit_reached" or status["actor_updates"] != 3
+                or recorded["method"] != method or saved["config"]["method"] != method):
+            raise RuntimeError(f"{method} isolated campaign failed: {status}")
+    return json.dumps({"source_sha256": SOURCE_SHA256, "campaigns": results})

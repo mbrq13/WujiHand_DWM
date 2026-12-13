@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -12,6 +13,7 @@ APP = "wuji-hand-dwm"
 VOLUME = "dwm-emb1-evaluation"
 MAX_SEGMENT_SECONDS = 6 * 3600
 TERMINAL = {"completed", "stopped", "limit_reached"}
+WORKERS = {"ppo": "train_ppo", "dwm": "train_dwm", "dmo": "train"}
 
 
 def campaign_path(name):
@@ -28,6 +30,20 @@ def validate_request(request):
             raise ValueError(f"{key} must be finite and positive")
     if request["segment_seconds"] > MAX_SEGMENT_SECONDS:
         raise ValueError("segments may run for up to six hours")
+    if "settings" in request:
+        settings = request["settings"]
+        if settings["method"] not in WORKERS or settings["method"] != request.get("method"):
+            raise ValueError("campaign method does not match its frozen configuration")
+        if settings_digest(settings) != request.get("settings_sha256"):
+            raise ValueError("campaign configuration digest differs")
+
+
+def settings_digest(settings):
+    return hashlib.sha256(json.dumps(settings, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def campaign_worker(request):
+    return WORKERS[request["method"]] if "method" in request else "train"
 
 
 def read_json(path, default=None):
@@ -82,6 +98,8 @@ def run_segment(root, name, epoch, ordinal, call_id, volume, run_training, enque
         training_seconds=base,
         seed=request["seed"],
         config=request["config"],
+        method=request.get("method"),
+        settings_sha256=request.get("settings_sha256"),
         run=f"{campaign_path(name)}/run",
     )
 
@@ -112,7 +130,7 @@ def run_segment(root, name, epoch, ordinal, call_id, volume, run_training, enque
         return stop_file.exists()
 
     run_training(
-        request["config"],
+        request.get("settings", request["config"]),
         request["seed"],
         resume="run" if resume else None,
         result_root=directory,

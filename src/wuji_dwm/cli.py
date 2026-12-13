@@ -19,7 +19,10 @@ def load_actor(run_dir, checkpoint="checkpoint.pt"):
     ck = torch.load(run_dir / checkpoint, map_location="cpu", weights_only=False, mmap=True)
     cfg = ck["config"]
     env = WujiEnv(EnvConfig(**cfg["env"]))
-    actor = Actor(env.obs_dim, tuple(cfg.get("actor_hidden", [512, 256, 128])))
+    actor = Actor(
+        env.obs_dim, tuple(cfg.get("actor_hidden", [512, 256, 128])),
+        squash_limit=env.cfg.action_limit if cfg.get("ppo_action_distribution") == "tanh_normal" else None,
+    )
     actor.load_state_dict(ck["actor"])
     actor.eval()
     return actor, cfg
@@ -28,7 +31,7 @@ def load_actor(run_dir, checkpoint="checkpoint.pt"):
 def load_exported(path):
     payload = torch.load(path, map_location="cpu", weights_only=False)
     obs_dim = int(payload["config"].get("history", 8)) * 49
-    actor = Actor(obs_dim, tuple(payload["actor_hidden"]))
+    actor = Actor(obs_dim, tuple(payload["actor_hidden"]), squash_limit=payload.get("squash_limit"))
     actor.load_state_dict(payload["actor"])
     actor.eval()
     return actor, payload["config"]
@@ -114,6 +117,7 @@ def main():
     e.add_argument("run_dir")
     e.add_argument("--seeds", nargs="+", type=int, default=[1000, 1001])
     e.add_argument("--varied", action="store_true", help="vary valid start joints, velocities and forward command")
+    e.add_argument("--detailed", action="store_true", help="include per-geometry forces and slip")
     e.add_argument("--best", action="store_true")
     v = sub.add_parser("video")
     v.add_argument("run_dir")
@@ -126,6 +130,10 @@ def main():
     x.add_argument("--output", required=True)
     play_parser = sub.add_parser("play")
     play_parser.add_argument("run_dir")
+    for command in (e, v, x, play_parser):
+        command.add_argument("--checkpoint", help="checkpoint filename inside run_dir")
+        command.add_argument("--forward", action="store_true",
+                             help="use the fixed 0.05 m/s, 20 s comparison protocol")
     d = sub.add_parser("diagnose")
     d.add_argument("run_dir")
     d.add_argument("--horizon", type=int, default=8)
@@ -224,10 +232,15 @@ def main():
         )
     elif a.command in {"evaluate", "video", "export", "play"}:
         actor, cfg = load_actor(
-            a.run_dir, "best_checkpoint.pt" if getattr(a, "best", False) else "checkpoint.pt"
+            a.run_dir, a.checkpoint or (
+                "best_checkpoint.pt" if getattr(a, "best", False) else "checkpoint.pt"
+            )
         )
+        if a.forward:
+            cfg["env"].update(task="forward", command=[0.05, 0., 0.], episode_seconds=20.,
+                              domain_randomization=False)
         if a.command == "evaluate":
-            print(json.dumps(evaluate(actor, cfg, a.seeds, varied=a.varied), indent=2))
+            print(json.dumps(evaluate(actor, cfg, a.seeds, varied=a.varied, detailed=a.detailed), indent=2))
         elif a.command == "video":
             render_video(actor, cfg, a.output, a.frames, a.stride)
         elif a.command == "play":
@@ -239,6 +252,7 @@ def main():
                     actor=actor.state_dict(),
                     config=cfg["env"],
                     actor_hidden=cfg.get("actor_hidden", [512, 256, 128]),
+                    squash_limit=actor.squash_limit,
                 ),
                 a.output,
             )

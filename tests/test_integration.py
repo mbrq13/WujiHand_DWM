@@ -117,3 +117,49 @@ def test_failed_cpu_audit_journals_actor_rollback_without_serializing_replay(tmp
     timings = [json.loads(line) for line in (run / "infrastructure_timings.jsonl").read_text().splitlines()]
     assert not any(row.get("includes_replay") and row["iteration"] == event["iteration"]
                    for row in timings)
+
+
+def test_ppo_resume_preserves_policy_normalization_adam_and_adaptive_lr(tmp_path):
+    cfg = load_config("smoke")
+    cfg.update(method="ppo", warmup_steps=0, max_physical_steps=1000, max_iterations=2,
+               evaluation_interval=100, ppo_target_kl=0.01, ppo_minibatches=2, ppo_epochs=2)
+    cfg["env"]["episode_seconds"] = 0.04
+    uninterrupted = train(cfg, seed=9, result_root=tmp_path)
+    stopped = train(cfg | {"max_iterations": 1}, seed=9, result_root=tmp_path)
+    train(cfg, seed=9, result_root=tmp_path, resume=stopped.name)
+    full, resumed = [torch.load(run / "checkpoint.pt", weights_only=False)
+                     for run in (uninterrupted, stopped)]
+    for ck in (full, resumed):
+        assert not {"dynamics", "replay_storage", "wm_optimizer"}.intersection(ck)
+        assert ck["imagined_steps"] == 0
+        assert ck["actor_updates"] == 2
+    for key in ("actor", "critic"):
+        for param, value in full[key].items():
+            torch.testing.assert_close(value, resumed[key][param], rtol=0., atol=0.)
+    torch.testing.assert_close(full["ppo_log_std"], resumed["ppo_log_std"], rtol=0., atol=0.)
+    a, b = full["ppo_optimizer"], resumed["ppo_optimizer"]
+    assert a["param_groups"] == b["param_groups"]
+    for param, values in a["state"].items():
+        for key, value in values.items():
+            torch.testing.assert_close(value, b["state"][param][key], rtol=0., atol=0.)
+    actor, _ = load_actor(stopped)
+    assert actor.squash_limit == 1
+
+
+def test_dwm_calibrates_its_critic_before_imagined_updates(tmp_path):
+    cfg = load_config("smoke")
+    cfg.update(method="dwm", warmup_steps=0, max_physical_steps=1000, max_iterations=3,
+               rollout_steps=2, wm_horizon=2, dwm_physical_critic=True,
+               dwm_critic_horizon=2, dwm_critic_warmup_updates=2,
+               actor_bootstrap_weight=0.25, actor_bootstrap_grad_ratio=0.3)
+    cfg["env"]["episode_seconds"] = 0.08
+    run = train(cfg, seed=9, result_root=tmp_path)
+    rows = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+    assert rows[0]["physical_critic_updates"] == 1
+    assert rows[0]["imagined_steps"] == 0
+    assert rows[1]["imagined_steps"] > 0
+    assert rows[-1]["physical_gradient_steps"] == 0
+    assert rows[-1]["actor_bootstrap_effective_weight"] <= 0.25
+    ck = torch.load(run / "checkpoint.pt", weights_only=False)
+    assert "reward" in ck["replay_storage"].keys()
+    assert "ppo_optimizer" not in ck

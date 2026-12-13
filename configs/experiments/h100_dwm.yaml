@@ -1,0 +1,121 @@
+# Random actor, critic and DWM. Physical exploration calibrates the critic before imagined updates.
+env:
+  task: forward
+  reward: v2
+  episode_seconds: 20
+  control_dt: 0.02
+  physics_dt: 0.005
+  action_scale: 0.06
+  filter_hz: 3
+  delay_steps: 1
+  footprint_weight: -30
+  footprint_axes:
+  - 0.25
+  - 1
+  - 1
+  direction_weight: -0.5
+  lift_weight: 6.25
+  yaw_weight: 0.5
+  progress_weight: 0
+  extra_regularization_scale: 0
+  paper_termination: true
+  reward_term_scales:
+    palm: 0
+  command:
+  - 0.05
+  - 0.0
+  - 0.0
+  device_reset_rng: true
+lift_weight_final: 0.625
+lift_decay_start_per_env: 18000
+lift_decay_duration_per_env: 36000
+yaw_start_per_env: 18000
+actor_hidden:
+- 512
+- 256
+- 128
+critic_hidden:
+- 256
+- 128
+- 64
+gamma: 0.99
+lam: 0.95
+sim_backend: mjlab_warp
+sim_device: cuda:0
+learner_device: cuda:0
+num_envs: 4096
+fixed_forward_evaluation: true
+grad_clip: 1.0
+max_runtime_seconds: 21600
+cpu_audit_interval: 100
+evaluation_interval: 50
+checkpoint_interval: 100
+matmul_precision: high
+model_hidden:
+- 512
+- 512
+- 256
+wm_geometry_features: true
+wm_stratified_replay: true
+wm_loss_weights:
+  root_position: 1.0
+  root_orientation: 1.0
+  joint_position: 1.0
+  base_linear_velocity: 2.0
+  base_angular_velocity: 1.0
+  joint_velocity: 1.0
+  tip_position: 1.0
+  tip_contact: 0.5
+  tip_force: 0.5
+  forbidden_contact: 1.0
+jacobian_experience: /results/artifacts/experience/manual_train_64k.npz
+jacobian_labels: /results/artifacts/experience/manual_jacobian_labels.npz
+historical_experience: /results/experience/motor_cpu_v1
+historical_fraction: 0.25
+method: dwm
+rollout_steps: 8
+replay_capacity: 96
+horizon: 16
+wm_horizon: 4
+wm_batch_size: 2048
+wm_batches: 2
+actor_batch_size: 768
+actor_lr: 2.0e-05
+wm_lr: 0.0002
+warmup_steps: 0
+warmup_seconds_per_env: 5.12
+normalizer_freeze_steps: 4194304
+dwm_physical_critic: true
+dwm_critic_horizon: 16
+dwm_critic_batch_size: 256
+dwm_critic_warmup_updates: 32
+actor_bootstrap_weight: 0.25
+actor_bootstrap_grad_ratio: 0.3
+actor_bootstrap_ramp_updates: 256
+motor_exploration: true
+motor_policy_fraction: 0.25
+motor_amplitude_range:
+- 0.015
+- 0.12
+motor_center_on_policy: true
+motor_support_excitation: true
+jacobian_weight: 0.05
+jacobian_label_batch_size: 128
+artifact_sha256:
+  jacobian_experience: 4a245eca3c6544033b8a9e0fb4b16a0506cfb062b57db9c5d0b768d5a996c6d1
+  jacobian_labels: b28c1bc4011f7f96347b7ca7007fcc0ec3bcfcf13ab5b96379469f0f15038641
+policy_probe_protocol: warp_progress
+policy_probe_graph: true
+policy_probe_steps: 96
+policy_probe_anchors:
+- 0
+- 125
+- 250
+- 400
+- 575
+- 760
+validation_datasets:
+- /results/experience/motor_pilot_v2
+- /results/experience/correlated_cpu_v1
+max_iterations: 1000000000
+max_physical_steps: 1000000000000

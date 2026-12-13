@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 import torch
 from torch import nn
-from torch.distributions import Normal
+from torch.nn import functional as F
 
 from .models import StateLayout, actor_frame
 from .reward import reward, termination_probability
@@ -49,7 +49,7 @@ def physical_gae_targets(values, successor, rewards, terminated, truncated, gamm
     targets = torch.empty_like(values)
     for t in reversed(range(len(values))):
         done = terminated[t] | truncated[t]
-        delta = rewards[t] + gamma * (~terminated[t]).float() * successor[t] - values[t]
+        delta = rewards[t] + gamma * successor[t].masked_fill(terminated[t], 0) - values[t]
         advantage = delta + gamma * lam * (~done).float() * advantage
         targets[t] = values[t] + advantage
     return targets
@@ -197,6 +197,8 @@ class BpttTrainer:
         reward_config=None,
         bootstrap_weight=1.0,
         audit_actor_gradients=False,
+        bootstrap_grad_ratio=None,
+        physical_critic=False,
     ):
         self.actor, self.critic, self.dynamics = actor, critic, dynamics
         self.layout, self.nominal_tip = layout, nominal_tip
@@ -209,6 +211,8 @@ class BpttTrainer:
         self.reward_config = reward_config
         self.bootstrap_weight = bootstrap_weight
         self.audit_actor_gradients = audit_actor_gradients
+        self.bootstrap_grad_ratio = bootstrap_grad_ratio
+        self.physical_critic = physical_critic
         self.horizon, self.gamma, self.lam, self.grad_clip = horizon, gamma, lam, grad_clip
         self.actor_optimizer = torch.optim.Adam(actor.parameters(), lr=lr)
         self.critic_optimizer = torch.optim.Adam(critic.parameters(), lr=lr)
@@ -253,14 +257,32 @@ class BpttTrainer:
             obs = torch.cat([obs[..., frame.shape[-1] :], frame], -1)
             state = next_state
         bootstrap = self.gamma**self.horizon * survival * self.critic(state)
-        gradient_metrics = self.actor_gradient_split(ret, bootstrap)
-        actor_loss = -(ret + self.bootstrap_weight * bootstrap).mean()
+        weight = self.bootstrap_weight
         self.actor_optimizer.zero_grad(set_to_none=True)
-        actor_loss.backward()
+        gradient_metrics = {}
+        if self.bootstrap_grad_ratio is not None:
+            parameters, immediate_grads, bootstrap_grads = self._gradient_parts(ret, bootstrap)
+            gradient_metrics = self._gradient_metrics(immediate_grads, bootstrap_grads)
+            return_norm = gradient_metrics["actor_return_grad_norm"]
+            bootstrap_norm = gradient_metrics["actor_bootstrap_grad_norm"]
+            weight = min(weight, self.bootstrap_grad_ratio * return_norm / max(bootstrap_norm, 1e-12))
+            for param, immediate, terminal in zip(parameters, immediate_grads, bootstrap_grads):
+                param.grad = -(immediate + weight * terminal)
+        actor_loss = -(ret + weight * bootstrap).mean()
+        if self.bootstrap_grad_ratio is None:
+            gradient_metrics = self.actor_gradient_split(ret, bootstrap)
+            actor_loss.backward()
         grad = nn.utils.clip_grad_norm_(self.actor.parameters(), self.grad_clip)
-        if not torch.isfinite(actor_loss):
+        if not bool(torch.isfinite(actor_loss) & torch.isfinite(grad)):
             raise FloatingPointError("actor loss became non-finite")
         self.actor_optimizer.step()
+        stats = dict(
+            **gradient_metrics, actor_loss=float(actor_loss.detach()),
+            actor_grad_norm=float(grad), actor_bootstrap_effective_weight=float(weight),
+            imagined_transitions=initial_state.shape[0] * self.horizon,
+        )
+        if self.physical_critic:
+            return stats
         self.critic.train().requires_grad_(True)
         states_t = torch.stack(states)
         rewards_t, dones_t = torch.stack(rewards), torch.stack(dones)
@@ -278,20 +300,42 @@ class BpttTrainer:
         critic_loss.backward()
         nn.utils.clip_grad_norm_(self.critic.parameters(), self.grad_clip)
         self.critic_optimizer.step()
-        return dict(
-            **gradient_metrics,
-            actor_loss=float(actor_loss.detach()),
-            critic_loss=float(critic_loss.detach()),
-            actor_grad_norm=float(grad),
-            imagined_transitions=initial_state.shape[0] * self.horizon,
+        return stats | {"critic_loss": float(critic_loss.detach())}
+
+    def fit_physical_critic(self, window):
+        """Fit short physical returns from the run's exploratory behavior."""
+        self.critic.train().requires_grad_(True)
+        states, successor, rewards, terminated, truncated = (
+            window[name].transpose(0, 1)
+            for name in ("state", "next_state", "reward", "terminated", "truncated")
         )
+        values = self.critic(states)
+        with torch.no_grad():
+            targets = physical_gae_targets(
+                values.detach(), self.critic(successor), rewards, terminated, truncated,
+                self.gamma, self.lam,
+            )
+        loss = F.smooth_l1_loss(values, targets)
+        self.critic_optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        nn.utils.clip_grad_norm_(self.critic.parameters(), self.grad_clip)
+        self.critic_optimizer.step()
+        return float(loss.detach())
 
     def actor_gradient_split(self, immediate, bootstrap):
         if not self.audit_actor_gradients:
             return {}
+        _, grad_return, grad_bootstrap = self._gradient_parts(immediate, bootstrap)
+        return self._gradient_metrics(grad_return, grad_bootstrap)
+
+    def _gradient_parts(self, immediate, bootstrap):
         parameters = tuple(self.actor.parameters())
         grad_return = torch.autograd.grad(immediate.mean(), parameters, retain_graph=True)
         grad_bootstrap = torch.autograd.grad(bootstrap.mean(), parameters, retain_graph=True)
+        return parameters, grad_return, grad_bootstrap
+
+    @staticmethod
+    def _gradient_metrics(grad_return, grad_bootstrap):
         r = torch.cat([grad.flatten() for grad in grad_return])
         b = torch.cat([grad.flatten() for grad in grad_bootstrap])
         r_norm, b_norm = r.norm(), b.norm()
@@ -812,62 +856,135 @@ class DmoTrainer:
         return result
 
 
+class PPORollout:
+    """Reusable on-policy storage, with pre-reset successor values."""
+
+    def __init__(self, obs, state, steps):
+        n = len(obs)
+        self.data = {
+            "obs": obs.new_empty(steps, *obs.shape),
+            "state": state.new_empty(steps, *state.shape),
+            "raw": obs.new_empty(steps, n, 20),
+            "mean": obs.new_empty(steps, n, 20),
+            "logp": obs.new_empty(steps, n),
+            "reward": obs.new_empty(steps, n),
+            "successor": obs.new_empty(steps, n),
+            "terminated": torch.empty((steps, n), device=obs.device, dtype=torch.bool),
+            "truncated": torch.empty((steps, n), device=obs.device, dtype=torch.bool),
+        }
+        self.size = 0
+
+    def append(self, **transition):
+        for field, value in transition.items():
+            self.data[field][self.size].copy_(value)
+        self.size += 1
+
+    def batch(self):
+        return {key: value[:self.size] for key, value in self.data.items()}
+
+
+def squashed_log_prob(raw, mean, log_std, action_limit):
+    log_normal = -0.5 * ((raw - mean) * (-log_std).exp()).square() - log_std
+    log_jacobian = 2 * (math.log(2) - raw - F.softplus(-2 * raw))
+    return (log_normal - 0.5 * math.log(2 * math.pi) - log_jacobian
+            - math.log(action_limit)).sum(-1)
+
+
 class PPOTrainer:
     def __init__(
-        self, actor, critic, lr=3e-4, gamma=0.99, lam=0.95, clip=0.2, entropy=0.005, grad_clip=1.0
+        self, actor, critic, lr=3e-4, gamma=0.99, lam=0.95, clip=0.2, entropy=0.005,
+        grad_clip=1.0, target_kl=None, lr_min=1e-5, lr_max=1e-2, action_limit=1.0,
     ):
         self.actor, self.critic = actor, critic
-        self.log_std = nn.Parameter(torch.full((20,), -0.7, device=next(actor.parameters()).device))
-        self.optimizer = torch.optim.Adam(
-            [*actor.parameters(), *critic.parameters(), self.log_std], lr=lr
-        )
+        device = next(actor.parameters()).device
+        self.log_std = nn.Parameter(torch.full((20,), -0.7, device=device))
+        self.parameters = [*actor.parameters(), *critic.parameters(), self.log_std]
+        self.optimizer = torch.optim.Adam(self.parameters, lr=lr, fused=device.type == "cuda")
         self.gamma, self.lam, self.clip, self.entropy = gamma, lam, clip, entropy
-        self.grad_clip = grad_clip
+        self.grad_clip, self.action_limit = grad_clip, action_limit
+        self.target_kl, self.lr_min, self.lr_max = target_kl, lr_min, lr_max
+        for norm in (actor.norm, critic.norm):
+            norm.count.fill_(1)
+            norm.m2.fill_(1)
 
+    @torch.no_grad()
     def act(self, obs):
-        mean = self.actor(obs)
-        normal = Normal(mean, self.log_std.exp())
-        raw = normal.rsample()
-        action = torch.tanh(raw)
-        logp = normal.log_prob(raw).sum(-1) - torch.log(1 - action.square() + 1e-6).sum(-1)
-        return action.detach(), logp.detach()
+        mean = self.actor.policy_mean(obs)
+        log_std = self.log_std.clamp(-5, 2)
+        raw = mean + log_std.exp() * torch.randn_like(mean)
+        action = self.action_limit * raw.tanh()
+        logp = squashed_log_prob(raw, mean, log_std, self.action_limit)
+        return action, raw, mean, logp
 
-    def update(
-        self, obs, states, actions, old_logp, rewards, dones, last_state, epochs=5, minibatches=4
-    ):
+    def update(self, batch, *, epochs=5, minibatches=4, update_norm=True):
+        old_log_std = self.log_std.detach().clamp(-5, 2).clone()
         with torch.no_grad():
-            returns = gae_returns(
-                self.critic(states), self.critic(last_state), rewards, dones, self.gamma, self.lam
+            old_values = self.critic(batch["state"])
+            returns = physical_gae_targets(
+                old_values, batch["successor"], batch["reward"], batch["terminated"],
+                batch["truncated"], self.gamma, self.lam,
             )
-            advantage = returns - self.critic(states)
-            advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-6)
-        obs, states, actions, old_logp = [x.flatten(0, 1) for x in (obs, states, actions, old_logp)]
+            advantage = returns - old_values
+            advantage = (advantage - advantage.mean()) / (advantage.std(unbiased=False) + 1e-6)
+        obs, states, raw, old_mean, old_logp = (
+            batch[name].flatten(0, 1) for name in ("obs", "state", "raw", "mean", "logp")
+        )
         returns, advantage = returns.flatten(), advantage.flatten()
-        n = len(obs)
-        losses = []
+        size = len(obs)
+        if not 1 <= minibatches <= size or epochs < 1:
+            raise ValueError("PPO epochs and minibatches must be positive and fit the rollout")
+        # Size-weighted means also work for a shortened final rollout.
+        totals = obs.new_zeros(5)
         for _ in range(epochs):
-            for ids in torch.randperm(n, device=obs.device).chunk(minibatches):
-                normal = Normal(self.actor(obs[ids]), self.log_std.exp())
-                clipped = actions[ids].clamp(-0.99999, 0.99999)
-                raw = torch.atanh(clipped)
-                logp = normal.log_prob(raw).sum(-1) - torch.log(1 - clipped.square() + 1e-6).sum(-1)
+            for ids in torch.tensor_split(torch.randperm(size, device=obs.device), minibatches):
+                mean = self.actor.policy_mean(obs[ids])
+                log_std = self.log_std.clamp(-5, 2)
+                logp = squashed_log_prob(raw[ids], mean, log_std, self.action_limit)
                 ratio = (logp - old_logp[ids]).exp()
-                surrogate = torch.minimum(
-                    ratio * advantage[ids],
-                    ratio.clamp(1 - self.clip, 1 + self.clip) * advantage[ids],
-                )
+                adv = advantage[ids]
+                policy_loss = -torch.minimum(
+                    ratio * adv, ratio.clamp(1 - self.clip, 1 + self.clip) * adv
+                ).mean()
                 value_loss = (self.critic(states[ids]) - returns[ids]).square().mean()
-                loss = (
-                    -surrogate.mean()
-                    + 0.5 * value_loss
-                    - self.entropy * normal.entropy().sum(-1).mean()
-                )
+                sample = mean + log_std.exp() * torch.randn_like(mean)
+                entropy = -squashed_log_prob(sample, mean, log_std, self.action_limit).mean()
+                loss = policy_loss + 0.5 * value_loss - self.entropy * entropy
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                nn.utils.clip_grad_norm_(
-                    [*self.actor.parameters(), *self.critic.parameters(), self.log_std],
-                    self.grad_clip,
-                )
+                nn.utils.clip_grad_norm_(self.parameters, self.grad_clip)
                 self.optimizer.step()
-                losses.append(float(loss.detach()))
-        return dict(ppo_loss=sum(losses) / len(losses))
+                clip_fraction = ((ratio.detach() - 1).abs() > self.clip).float().mean()
+                totals += len(ids) * torch.stack(
+                    (loss.detach(), policy_loss.detach(), value_loss.detach(), entropy.detach(),
+                     clip_fraction)
+                )
+
+        with torch.no_grad():
+            # The bijective squashing transform cancels in KL(old || new).
+            log_std = self.log_std.clamp(-5, 2)
+            new_mean = self.actor.policy_mean(obs)
+            kl = (log_std - old_log_std + 0.5 * (
+                (2 * (old_log_std - log_std)).exp()
+                + ((old_mean - new_mean) * (-log_std).exp()).square() - 1
+            )).sum(-1).mean()
+            value_variance = returns.var(unbiased=False)
+            explained = 1 - (returns - self.critic(states)).var(unbiased=False) / value_variance.clamp(min=1e-8)
+            explained = torch.where(value_variance > 1e-8, explained, 0.)
+            values = torch.cat((totals / (epochs * size), kl[None], explained[None])).cpu().tolist()
+            if not all(math.isfinite(value) for value in values):
+                raise FloatingPointError("non-finite PPO optimization metrics")
+            if update_norm:
+                self.actor.norm.update(obs)
+                self.critic.norm.update(states)
+        stats = dict(zip(("ppo_loss", "ppo_policy_loss", "ppo_value_loss", "ppo_entropy",
+                          "ppo_clip_fraction", "ppo_kl", "ppo_explained_variance"), values))
+        lr = self.optimizer.param_groups[0]["lr"]
+        stats["ppo_lr_used"] = lr
+        if self.target_kl is not None:
+            if stats["ppo_kl"] > 2 * self.target_kl:
+                lr = max(self.lr_min, lr / 1.5)
+            elif stats["ppo_kl"] < self.target_kl / 2:
+                lr = min(self.lr_max, lr * 1.5)
+            for group in self.optimizer.param_groups:
+                group["lr"] = lr
+        return stats | {"ppo_lr": lr, "ppo_optimizer_steps": epochs * minibatches}

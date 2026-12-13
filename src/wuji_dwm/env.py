@@ -49,6 +49,7 @@ class EnvConfig:
     pad_axes_local: tuple[tuple[float, float, float], ...] | None = None
     history: int = 8
     domain_randomization: bool = False
+    device_reset_rng: bool = False
     friction_range: tuple[float, float] = (0.3, 1.3)
     gain_range: tuple[float, float] = (0.78, 1.22)
 

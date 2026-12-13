@@ -148,15 +148,22 @@ def actor_frame(state, layout: StateLayout, nominal_q=None):
 
 
 class Actor(nn.Module):
-    def __init__(self, obs_dim=392, hidden=(512, 256, 128)):
+    def __init__(self, obs_dim=392, hidden=(512, 256, 128), *, squash_limit=None):
         super().__init__()
         self.norm = RunningNorm(obs_dim)
+        self.squash_limit = squash_limit
         self.net = mlp(obs_dim, tuple(hidden), 20)
         nn.init.normal_(self.net[-1].weight, std=1e-3)
         nn.init.zeros_(self.net[-1].bias)
 
+    def policy_mean(self, obs):
+        return self.net(self.norm(obs))
+
     def forward(self, obs):
-        return self.net(self.norm(obs)).clamp(-1, 1)
+        mean = self.policy_mean(obs)
+        if self.squash_limit is not None:
+            return self.squash_limit * mean.tanh()
+        return mean.clamp(-1, 1)
 
 
 class Critic(nn.Module):

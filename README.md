@@ -54,6 +54,6 @@ The world model predicts generalized-coordinate dynamics and contact-related sig
 
 ## Explore and reproduce
 
-Start with the [local quickstart](docs/QUICKSTART.md). Detailed commands, dependencies, cloud runs and evaluation live in the [documentation index](docs/README.md). The repository tracks the stance figures and a small exploratory evaluation video; training checkpoints and bulk replay data remain outside Git.
+Start with the [local quickstart](docs/QUICKSTART.md) or the [independent PPO and DWM pipelines on H100](docs/H100_PIPELINES.md). Detailed commands, dependencies, cloud runs and evaluation live in the [documentation index](docs/README.md). The repository tracks the stance figures and a small exploratory evaluation video; training checkpoints and bulk replay data remain outside Git.
 
 **Research basis:** [SuperMimic](https://github.com/HybridRobotics/supermimic) for the differentiable world-model training approach; [*Fingers as Legs*](https://arxiv.org/abs/2609.17172) for the hand-locomotion task and reward inspiration; [WUJI MuJoCo model](https://github.com/wuji-technology/mujoco-sim) for the simulated hand. This is an independent adaptation, not a reproduction of either paper. See [upstream adaptation](docs/UPSTREAM_ADAPTATION.md), [third-party notices](THIRD_PARTY_NOTICES.md) and [license](LICENSE).

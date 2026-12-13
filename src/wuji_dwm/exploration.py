@@ -26,6 +26,7 @@ class MotorExplorer:
         amplitude_range=(0.015, 0.12),
         policy_fraction=0.25,
         center_on_policy=False,
+        support_excitation=False,
     ):
         if not 0 <= policy_fraction <= 1:
             raise ValueError("policy_fraction must lie in [0, 1]")
@@ -38,6 +39,7 @@ class MotorExplorer:
         self.generator = torch.Generator(device=device).manual_seed(seed)
         self.amplitude_range, self.policy_fraction = (low, high), policy_fraction
         self.center_on_policy = center_on_policy
+        self.support_excitation = support_excitation
         self.episode = torch.full((n,), -1, device=device, dtype=torch.long)
         self.age = torch.zeros(n, device=device)
         self.noise = torch.zeros(n, 20, device=device)
@@ -105,7 +107,16 @@ class MotorExplorer:
         signal = torch.where((self.signal == 3)[:, None], self.noise.tanh(), signal)
         # Start continuously from the actual reset target, then ramp the envelope.
         envelope = (t / 0.3).clamp(0, 1)
-        excursion = self.amplitude * envelope * signal * self.mask
+        mask = self.mask
+        if self.support_excitation:
+            # Pair a currently unloaded fingertip with a loaded one in pair lanes.
+            # Slow-changing noise breaks ties and changes the explored combination.
+            load = state[:, layout.tip_force] + 0.15 * self.noise[:, ::4]
+            pairs = load.argsort(dim=-1)
+            fingers = torch.arange(5, device=self.device)
+            pair_mask = ((fingers == pairs[:, :1]) | (fingers == pairs[:, -1:]))
+            mask = torch.where((self.mode == 2)[:, None], pair_mask.repeat_interleave(4, -1), mask)
+        excursion = self.amplitude * envelope * signal * mask
         if self.center_on_policy and actor_action is not None and not warmup:
             increment = excursion - self.previous_excursion
             actor_increment = self.cfg.action_scale * torch.tanh(actor_action)

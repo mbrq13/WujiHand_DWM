@@ -117,3 +117,98 @@ def _measure(cfg, output, iterations):
         physical_transitions=round(hours * 3600 * result["throughput_transitions_s"]),
     ) for hours in (4, 8, 12, 24)]
     return result
+
+
+def pipeline_sweep(configs, output, *, iterations=7, seed=43, callback=None):
+    """Bounded PPO and DWM measurements, including a real evaluation and checkpoint."""
+    report = {"gpu": torch.cuda.get_device_name(), "iterations": iterations, "results": []}
+    for cfg in configs:
+        for n in (4096, 8192, 16384):
+            case = {"method": cfg["method"], "num_envs": n}
+            measurement_cfg = cfg | {"num_envs": n}
+            if cfg["method"] == "dwm":
+                # Exercise both post-calibration stages without running the full warm-up.
+                measurement_cfg |= {
+                    "warmup_seconds_per_env": 0., "dwm_critic_warmup_updates": 1,
+                }
+            with tempfile.TemporaryDirectory(prefix="wuji-h100-bench-") as scratch:
+                try:
+                    case.update(_measure_pipeline(measurement_cfg, Path(scratch), iterations, seed))
+                except (RuntimeError, ValueError) as exc:
+                    case["error"] = str(exc)
+            gc.collect()
+            torch.cuda.empty_cache()
+            report["results"].append(case)
+            atomic_json(output, report)
+            if callback is not None:
+                callback()
+            print(json.dumps(case), flush=True)
+    return report
+
+
+def _measure_pipeline(cfg, root, iterations, seed):
+    torch.cuda.reset_peak_memory_stats()
+    begin = time.perf_counter()
+    with tempfile.TemporaryFile(mode="w+") as samples:
+        monitor = subprocess.Popen([
+            "nvidia-smi", "--query-gpu=timestamp,utilization.gpu,memory.used",
+            "--format=csv,noheader,nounits", "--loop-ms=200",
+        ], stdout=samples, stderr=subprocess.DEVNULL)
+        try:
+            run = train(cfg, seed=seed, result_root=root, profile_iterations=iterations,
+                        profile_full_io=True)
+        finally:
+            monitor.terminate()
+            monitor.wait()
+        samples.seek(0)
+        gpu = [row for line in samples if len(row := line.strip().split(", ")) == 3]
+    rows = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+    if len(rows) != iterations:
+        raise RuntimeError(f"pipeline recorded {len(rows)} of {iterations} benchmark iterations")
+    first = rows[1]
+    measured = rows[2:-1]
+    seconds = measured[-1]["iteration_finished_seconds"] - first["iteration_finished_seconds"]
+    samples = []
+    for timestamp, util, memory in gpu:
+        stamp = time.mktime(time.strptime(timestamp.split(".")[0], "%Y/%m/%d %H:%M:%S"))
+        stamp += float("0." + timestamp.partition(".")[2])
+        if first["recorded_at"] <= stamp <= measured[-1]["recorded_at"] and util.isdigit():
+            samples.append((int(util), int(memory)))
+    timings = [json.loads(line) for line in (run / "infrastructure_timings.jsonl").read_text().splitlines()]
+    timing_fields = (
+        "collection_seconds", "policy_optimization_seconds", "world_model_optimization_seconds",
+        "physical_critic_seconds", "policy_verification_seconds",
+    )
+    checkpoint = run / "checkpoint.pt"
+    result = {
+        "config": {key: cfg[key] for key in ("method", "num_envs", "rollout_steps")},
+        "job_seconds": time.perf_counter() - begin,
+        "steady_seconds": seconds,
+        "physical_transitions_per_second": (measured[-1]["physical_steps"] - first["physical_steps"]) / seconds,
+        "actor_updates_per_second": (measured[-1]["actor_updates"] - first["actor_updates"]) / seconds,
+        "mean_stage_seconds": {key: statistics.mean(row.get(key, 0.) for row in measured)
+                               for key in timing_fields},
+        "evaluation_seconds": rows[-1]["evaluation_seconds"],
+        "evaluation_physical_steps": rows[-1]["evaluation_physical_steps"],
+        "checkpoint_seconds": sum(row["seconds"] for row in timings
+                                  if row.get("checkpoint") == "checkpoint.pt"),
+        "checkpoint_bytes": checkpoint.stat().st_size,
+        "torch_peak_gib": torch.cuda.max_memory_allocated() / 2**30,
+        "gpu_samples": len(samples),
+        "gpu_busy_mean_pct": statistics.mean(v for v, _ in samples) if samples else None,
+        "gpu_memory_peak_gib": max((m for _, m in samples), default=0) / 1024 if samples else None,
+        "collected_steps": rows[-1]["physical_steps"],
+        "physical_gradient_steps": rows[-1]["physical_gradient_steps"],
+        "imagined_steps": rows[-1]["imagined_steps"],
+        "verification_steps": rows[-1]["policy_verification_steps"],
+        "actor_updates": rows[-1]["actor_updates"],
+    }
+    if cfg["num_envs"] == 4096:
+        # Exercise checkpoint restoration through the real runner on the same GPU.
+        restored = train(cfg, seed=seed, result_root=root, resume=run.name, profile_iterations=1)
+        after = json.loads((restored / "metrics.jsonl").read_text().splitlines()[-1])
+        result["resume"] = {"passed": after["iteration"] == rows[-1]["iteration"] + 1
+                                      and after["actor_updates"] == rows[-1]["actor_updates"] + 1,
+                            "additional_physical_steps": after["total_physical_interactions"]
+                            - rows[-1]["total_physical_interactions"]}
+    return result

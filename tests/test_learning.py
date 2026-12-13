@@ -510,3 +510,33 @@ def test_contact_stratified_replay_keeps_valid_windows():
         assert not sample["terminated"][:, 0].any()
         assert (sample["state"][..., layout.contact] !=
                 sample["next_state"][..., layout.contact]).any()
+
+
+def test_ppo_uses_same_squashed_action_likelihood_at_collection_and_update():
+    from wuji_dwm.learners import PPOTrainer, squashed_log_prob
+    from wuji_dwm.models import Actor, Critic
+
+    actor = Actor(7, (8,), squash_limit=0.5)
+    trainer = PPOTrainer(actor, Critic(9, (8,)), action_limit=0.5)
+    obs = torch.randn(32, 7)
+    action, raw, mean, logp = trainer.act(obs)
+    torch.testing.assert_close(action, 0.5 * raw.tanh())
+    torch.testing.assert_close(
+        logp, squashed_log_prob(raw, actor.policy_mean(obs), trainer.log_std, 0.5)
+    )
+    assert torch.isfinite(
+        squashed_log_prob(torch.full_like(raw, 30.0), mean, trainer.log_std, 0.5)
+    ).all()
+    torch.testing.assert_close(actor(obs), 0.5 * mean.tanh())
+
+
+def test_ppo_gae_bootstraps_truncation_without_crossing_reset_or_fall():
+    from wuji_dwm.learners import physical_gae_targets
+
+    values = torch.tensor([[1.], [10.], [100.]])
+    next_values = torch.tensor([[3.], [float("nan")], [12.]])
+    rewards = torch.tensor([[2.], [4.], [7.]])
+    terminated = torch.tensor([[False], [True], [False]])
+    truncated = torch.tensor([[True], [True], [False]])
+    result = physical_gae_targets(values, next_values, rewards, terminated, truncated, 0.9, 0.95)
+    torch.testing.assert_close(result, torch.tensor([[4.7], [4.0], [17.8]]))

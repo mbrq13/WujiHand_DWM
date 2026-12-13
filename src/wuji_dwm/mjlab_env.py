@@ -74,6 +74,12 @@ class MjlabVectorEnv:
         self.decimation = round(ratio)
         self.reference = WujiEnv(cfg, seed=seed)
         self.rng = np.random.default_rng(seed)
+        self.reset_rng = (
+            torch.Generator(device=self.device).manual_seed(seed) if cfg.device_reset_rng else None
+        )
+        self.fixed_command = torch.tensor(cfg.command, dtype=torch.float32, device=self.device)
+        self.command_low = self.fixed_command.new_tensor([0., -0.16, -0.45])
+        self.command_width = self.fixed_command.new_tensor([0.16, 0.32, 0.90])
         self.model = mujoco.MjModel.from_xml_path(str(MODEL))
         self.sim = Simulation(
             n,
@@ -130,10 +136,11 @@ class MjlabVectorEnv:
         self.nominal_tips = torch.as_tensor(
             self.reference.nominal_tips, dtype=torch.float32, device=self.device
         )
+        self.footprint_axes = self.nominal_tips.new_tensor(cfg.footprint_axes)
         self.obs_dim = self.reference.obs_dim
         self.state_dim = self.reference.state_dim
         self._control_graph = None
-        self.reset()
+        self.reset(tensor=True)
 
     def _sync(self) -> None:
         if self.device.type == "cuda":
@@ -145,11 +152,14 @@ class MjlabVectorEnv:
 
     def _sample_commands(self, count: int) -> torch.Tensor:
         if self.cfg.task in {"standing", "recovery"}:
-            arr = np.zeros((count, 3), dtype=np.float32)
-        elif self.cfg.task == "forward":
-            arr = np.tile(np.asarray(self.cfg.command, dtype=np.float32), (count, 1))
-        else:
-            arr = self.rng.uniform([0, -0.16, -0.45], [0.16, 0.16, 0.45], (count, 3))
+            return self.fixed_command.new_zeros(count, 3)
+        if self.cfg.task == "forward":
+            return self.fixed_command.expand(count, 3).clone()
+        if self.reset_rng is not None:
+            return self.command_low + self.command_width * torch.rand(
+                count, 3, device=self.device, generator=self.reset_rng
+            )
+        arr = self.rng.uniform([0, -0.16, -0.45], [0.16, 0.16, 0.45], (count, 3))
         return torch.as_tensor(arr, dtype=torch.float32, device=self.device)
 
     def _sample_physical_parameters(self, ids: torch.Tensor) -> None:
@@ -160,16 +170,15 @@ class MjlabVectorEnv:
             self.gain_scale[ids] = 1
             return
         count = ids.numel()
-        self.friction_scale[ids] = torch.as_tensor(
-            self.rng.uniform(*self.cfg.friction_range, count),
-            dtype=torch.float32,
-            device=self.device,
-        )
-        self.gain_scale[ids] = torch.as_tensor(
-            self.rng.uniform(*self.cfg.gain_range, count),
-            dtype=torch.float32,
-            device=self.device,
-        )
+        for scale, (lo, hi) in ((self.friction_scale, self.cfg.friction_range),
+                                (self.gain_scale, self.cfg.gain_range)):
+            if self.reset_rng is None:
+                scale[ids] = torch.as_tensor(self.rng.uniform(lo, hi, count),
+                                             dtype=torch.float32, device=self.device)
+            else:
+                scale[ids] = lo + (hi - lo) * torch.rand(
+                    count, device=self.device, generator=self.reset_rng
+                )
         self._sync()
         self.sim.model.geom_friction[ids[:, None], self.tip_geoms[None, :], :] = (
             self.default_geom_friction[self.tip_geoms][None] * self.friction_scale[ids, None, None]
@@ -342,7 +351,10 @@ class MjlabVectorEnv:
             name: getattr(self, name).detach().cpu().numpy().copy()
             for name in ("target", "filtered", "delay", "previous_action", "command", "phase", "lift_ema", "had_contact", "steps", "friction_scale", "gain_scale", "history")
         }
-        return {"physical": physical, "memory": memory, "rng": self.rng.bit_generator.state}
+        result = {"physical": physical, "memory": memory, "rng": self.rng.bit_generator.state}
+        if self.reset_rng is not None:
+            result["device_reset_rng"] = self.reset_rng.get_state()
+        return result
 
     def restore(self, snapshot, tensor=False):
         self.sim.reset()
@@ -351,6 +363,8 @@ class MjlabVectorEnv:
         for name, values in snapshot["memory"].items():
             setattr(self, name, torch.as_tensor(values, device=self.device))
         self.rng.bit_generator.state = snapshot["rng"]
+        if self.reset_rng is not None and "device_reset_rng" in snapshot:
+            self.reset_rng.set_state(snapshot["device_reset_rng"].clone())
         if self.cfg.domain_randomization:
             ids = torch.arange(self.n, device=self.device)
             self.sim.model.geom_friction[ids[:, None], self.tip_geoms[None, :], :] = (
@@ -406,7 +420,7 @@ class MjlabVectorEnv:
         ) * (speed >= 0.02)
         yaw = self.cfg.yaw_weight * torch.exp(-((local_w[:, 2] - self.command[:, 2]) ** 2) / 0.225**2)
         footprint = self.cfg.footprint_weight * torch.sum(
-            (tips - self.nominal_tips) ** 2 * tips.new_tensor(self.cfg.footprint_axes),
+            (tips - self.nominal_tips) ** 2 * self.footprint_axes,
             dim=(1, 2),
         )
         qj = qpos[:, self.qidx]

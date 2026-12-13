@@ -21,7 +21,7 @@ from tensordict import TensorDict
 from .env import MODEL, STANCE, CpuVectorEnv, EnvConfig, WujiEnv, quat_rotate_inverse
 from .exploration import MotorExplorer, warmup_transitions
 from .kinematics import DifferentiableFingertips
-from .learners import BpttTrainer, DmoTrainer, PPOTrainer, WorldModelTrainer
+from .learners import BpttTrainer, DmoTrainer, PPORollout, PPOTrainer, WorldModelTrainer
 from .models import DYNAMICS_VERSION, Actor, Critic, Dynamics, StateLayout
 from .physical import contact_posture_summary
 from .replay_buffer import FieldSpec, ReplayBuffer
@@ -77,7 +77,7 @@ def atomic_save(payload, path):
     os.replace(temp, path)
 
 
-def make_buffer(num_envs, capacity, obs_dim, state_dim, device="cpu", nv=26):
+def make_buffer(num_envs, capacity, obs_dim, state_dim, device="cpu", nv=26, *, with_reward=False):
     schema = {
         "state": FieldSpec(state_dim),
         "next_state": FieldSpec(state_dim),
@@ -88,6 +88,8 @@ def make_buffer(num_envs, capacity, obs_dim, state_dim, device="cpu", nv=26):
         "terminated": FieldSpec(dtype=torch.bool),
         "truncated": FieldSpec(dtype=torch.bool),
     }
+    if with_reward:
+        schema["reward"] = FieldSpec()
     return ReplayBuffer(schema, capacity, num_envs, device=device)
 
 
@@ -503,13 +505,31 @@ def train(
     profile_iterations=None,
     audit_checkpoint=None,
     poll_audit=None,
+    profile_full_io=False,
 ):
     cfg = copy.deepcopy(config_name) if isinstance(config_name, dict) else load_config(config_name)
+    method = cfg["method"]
+    is_ppo = method == "ppo"
+    physical_critic = method == "dwm" and bool(cfg.get("dwm_physical_critic", False))
+    if is_ppo:
+        cfg.setdefault("ppo_action_distribution", "tanh_normal")
+        if cfg["ppo_action_distribution"] != "tanh_normal":
+            raise ValueError("PPO training requires the tanh-normal action distribution")
+        if cfg.get("pretrained_actor") or cfg.get("resume_phase"):
+            raise ValueError("PPO starts from scratch or resumes its own training checkpoint")
+        if cfg.get("warmup_steps", 0):
+            raise ValueError("PPO requires on-policy samples from the first rollout")
     phase = cfg.get("resume_phase") if resume is None else None
     migrate = bool(phase and phase.get("migrate"))
     managed = training_deadline is not None
     if backend_override is not None:
         cfg["sim_backend"] = backend_override
+    evaluation_cfg = cfg
+    if cfg.get("fixed_forward_evaluation", False):
+        evaluation_cfg = cfg | {"env": cfg["env"] | {
+            "task": "forward", "command": [0.05, 0., 0.], "episode_seconds": 20.,
+            "domain_randomization": False,
+        }}
     fingerprints = artifact_hashes(cfg)
     torch.set_float32_matmul_precision(cfg.get("matmul_precision", "highest"))
     torch.manual_seed(seed)
@@ -532,11 +552,11 @@ def train(
             "cuda:0" if backend == "mjlab_warp" and env.device.type == "cuda" else "cpu",
         )
     )
-    tensor_mode = backend == "mjlab_warp" and cfg["method"] in {"dmo", "dwm", "wm"}
-    if tensor_mode and (learner_device.type != "cuda" or env.device != learner_device):
-        raise RuntimeError("Warp model-based training requires matching CUDA simulation and learner devices")
+    tensor_mode = backend == "mjlab_warp"
+    if tensor_mode and env.device != learner_device:
+        raise RuntimeError("Warp training requires matching simulation and learner devices")
     obs_np, state_np = env.reset(tensor=True) if tensor_mode else env.reset()
-    exploration_state = (
+    exploration_state = None if is_ppo else (
         torch.zeros((n, 20), device=learner_device) if tensor_mode
         else np.zeros((n, 20), dtype=np.float32)
     )
@@ -548,13 +568,19 @@ def train(
         amplitude_range=tuple(cfg.get("motor_amplitude_range", [0.015, 0.12])),
         policy_fraction=float(cfg.get("motor_policy_fraction", 0.25)),
         center_on_policy=bool(cfg.get("motor_center_on_policy", False)),
-    ) if cfg.get("motor_exploration", False) else None
+        support_excitation=bool(cfg.get("motor_support_excitation", False)),
+    ) if not is_ppo and cfg.get("motor_exploration", False) else None
     if state_np.shape[-1] != L.dim:
         raise ValueError(f"state layout {state_np.shape[-1]} != {L.dim}")
-    actor = Actor(env.obs_dim, tuple(cfg.get("actor_hidden", [512, 256, 128]))).to(learner_device)
+    actor = Actor(
+        env.obs_dim, tuple(cfg.get("actor_hidden", [512, 256, 128])),
+        squash_limit=env_cfg.action_limit if is_ppo else None,
+    ).to(learner_device)
     if not resume and not phase and cfg.get("pretrained_actor"):
         path = Path(cfg["pretrained_actor"])
         payload = torch.load(path, map_location="cpu", weights_only=False)
+        if payload["config"].get("method") == "ppo":
+            raise ValueError("model-based training cannot initialize from a PPO actor")
         source_env = EnvConfig(**payload["config"]["env"])
         for field in ("physics_dt", "control_dt", "action_scale", "action_limit", "filter_hz",
                       "delay_steps", "history"):
@@ -564,141 +590,150 @@ def train(
     critic = Critic(env.state_dim, tuple(cfg.get("critic_hidden", [256, 128, 64]))).to(
         learner_device
     )
-    dynamics = Dynamics(
-        L,
-        DifferentiableFingertips(env.reference.model, env.reference.tip_sites),
-        tuple(cfg.get("model_hidden", [512, 512, 256])),
-        dt=env_cfg.control_dt,
-        action_scale=env_cfg.action_scale,
-        filter_hz=env_cfg.filter_hz,
-        substep_coeff=(round(env_cfg.control_dt / env_cfg.physics_dt) + 1)
-        / (2 * round(env_cfg.control_dt / env_cfg.physics_dt)),
-        action_limit=env_cfg.action_limit,
-        reward_version=env_cfg.reward,
-        control_offset=env.reference.control_offset,
-        geometry_features=cfg.get("wm_geometry_features", False),
-    ).to(learner_device)
-    dynamics.mlp_bf16 = bool(cfg.get("wm_mlp_bf16", False))
+    dynamics = wm = bptt = dmo = warp_verifier = None
     compilation_events = None
     compile_setup_seconds = 0.
-    if cfg.get("compile_dynamics", False):
-        from torch._dynamo.utils import compilation_time_metrics
+    if not is_ppo:
+        dynamics = Dynamics(
+            L,
+            DifferentiableFingertips(env.reference.model, env.reference.tip_sites),
+            tuple(cfg.get("model_hidden", [512, 512, 256])),
+            dt=env_cfg.control_dt,
+            action_scale=env_cfg.action_scale,
+            filter_hz=env_cfg.filter_hz,
+            substep_coeff=(round(env_cfg.control_dt / env_cfg.physics_dt) + 1)
+            / (2 * round(env_cfg.control_dt / env_cfg.physics_dt)),
+            action_limit=env_cfg.action_limit,
+            reward_version=env_cfg.reward,
+            control_offset=env.reference.control_offset,
+            geometry_features=cfg.get("wm_geometry_features", False),
+        ).to(learner_device)
+        dynamics.mlp_bf16 = bool(cfg.get("wm_mlp_bf16", False))
+        if cfg.get("compile_dynamics", False):
+            from torch._dynamo.utils import compilation_time_metrics
 
-        compilation_events = compilation_time_metrics
-        compile_started = time.monotonic()
-        dynamics.compile(dynamic=False)
-        compile_setup_seconds = time.monotonic() - compile_started
-    if not resume and not phase and cfg.get("pretrained_world_model"):
-        pretrained_path = Path(cfg["pretrained_world_model"])
-        if pretrained_path.is_dir():
-            pretrained_path = pretrained_path / "checkpoint.pt"
-        expected_hash = cfg.get("artifact_sha256", {}).get("pretrained_world_model")
-        if expected_hash:
-            with pretrained_path.open("rb") as source:
-                if hashlib.file_digest(source, "sha256").hexdigest() != expected_hash:
-                    raise ValueError("pretrained world-model checksum differs")
-        pretrained = torch.load(pretrained_path, map_location="cpu", weights_only=False)
-        if pretrained.get("dynamics_version") != DYNAMICS_VERSION:
-            raise ValueError("pretrained world model uses a different dynamics version")
-        hashes = pretrained.get("artifact_hashes", pretrained)
-        if (hashes.get("stance_sha256"), hashes.get("mjcf_sha256")) != (
-            fingerprints["stance_sha256"], fingerprints["mjcf_sha256"]
-        ):
-            raise ValueError("pretrained world model uses a different stance or MJCF")
-        pretrained_cfg = pretrained.get("config", {})
-        source_env = EnvConfig(**pretrained_cfg.get("env", {}))
-        for field in ("physics_dt", "control_dt", "action_scale", "action_limit", "filter_hz", "delay_steps", "history", "reward", "domain_randomization"):
-            if getattr(source_env, field) != getattr(env_cfg, field):
-                raise ValueError(f"pretrained controller differs: {field}")
-        dynamics.load_state_dict(pretrained["dynamics"])
-    wm = WorldModelTrainer(
-        dynamics,
-        cfg.get("wm_lr", 2e-4),
-        cfg.get("grad_clip", 1.0),
-        cfg.get("wm_loss_weights"),
-    )
-    nominal_tip = torch.as_tensor(
-        env.reference.nominal_tips, dtype=torch.float32, device=learner_device
-    )
-    bptt = BpttTrainer(
-        actor,
-        critic,
-        dynamics,
-        L,
-        nominal_tip,
-        nominal_height=env.reference.nominal_height,
-        nominal_q=torch.as_tensor(
-            env.reference.reference_q, dtype=torch.float32, device=learner_device
-        ),
-        control_offset=torch.as_tensor(
-            env.reference.control_offset, dtype=torch.float32, device=learner_device
-        ),
-        task=env_cfg.task,
-        version=env_cfg.reward,
-        lift_weight=env_cfg.lift_weight,
-        progress_weight=env_cfg.progress_weight,
-        yaw_weight=env_cfg.yaw_weight,
-        effort_gain=torch.as_tensor(
-            env.reference.base_gain, dtype=torch.float32, device=learner_device
-        ),
-        effort_limit=torch.as_tensor(
-            env.reference.model.actuator_forcerange.copy(),
-            dtype=torch.float32, device=learner_device,
-        ),
-        horizon=cfg.get("horizon", 8),
-        gamma=cfg.get("gamma", 0.99),
-        lam=cfg.get("lam", 0.95),
-        lr=cfg.get("actor_lr", 2e-4),
-        grad_clip=cfg.get("grad_clip", 1.0),
-        reward_config=env_cfg,
-        bootstrap_weight=float(cfg.get("actor_bootstrap_weight", 1.0)),
-        audit_actor_gradients=bool(cfg.get("audit_actor_gradients", False)),
-    )
-    dmo = DmoTrainer(
-        bptt, env_cfg, batch_size=int(cfg.get("actor_batch_size", 8)),
-        backend=backend, sim_device=cfg.get("sim_device", "cuda:0"),
-        probe_protocol=cfg.get("policy_probe_protocol", "replay_short"),
-        probe_scales=tuple(cfg.get("policy_probe_scales", (0., .25, .5, 1.))),
-        probe_graph=bool(cfg.get("policy_probe_graph", False)),
-        probe_steps=cfg.get("policy_probe_steps"),
-        probe_anchors=tuple(cfg.get("policy_probe_anchors", ())),
-        probe_combined=bool(cfg.get("policy_probe_combined", False)),
-    ) if cfg["method"] == "dmo" else None
-    warp_verifier = dmo.warp_verifier if dmo else None
-    if cfg["method"] == "dwm" and cfg.get("policy_probe_protocol") == "warp_progress":
-        if not tensor_mode:
-            raise ValueError("warp_progress requires MuJoCo Warp")
-        from .warp_probe import WarpPolicyVerifier
-
-        warp_verifier = WarpPolicyVerifier(
-            actor, env_cfg, env.device, tuple(cfg.get("policy_probe_scales", (0., .25, .5, 1.))),
-            bool(cfg.get("policy_probe_graph", False)), cfg.get("policy_probe_steps"),
-            tuple(cfg.get("policy_probe_anchors", ())), bool(cfg.get("policy_probe_combined", False)),
+            compilation_events = compilation_time_metrics
+            compile_started = time.monotonic()
+            dynamics.compile(dynamic=False)
+            compile_setup_seconds = time.monotonic() - compile_started
+        if not resume and not phase and cfg.get("pretrained_world_model"):
+            pretrained_path = Path(cfg["pretrained_world_model"])
+            if pretrained_path.is_dir():
+                pretrained_path = pretrained_path / "checkpoint.pt"
+            expected_hash = cfg.get("artifact_sha256", {}).get("pretrained_world_model")
+            if expected_hash:
+                with pretrained_path.open("rb") as source:
+                    if hashlib.file_digest(source, "sha256").hexdigest() != expected_hash:
+                        raise ValueError("pretrained world-model checksum differs")
+            pretrained = torch.load(pretrained_path, map_location="cpu", weights_only=False)
+            if pretrained.get("dynamics_version") != DYNAMICS_VERSION:
+                raise ValueError("pretrained world model uses a different dynamics version")
+            hashes = pretrained.get("artifact_hashes", pretrained)
+            if (hashes.get("stance_sha256"), hashes.get("mjcf_sha256")) != (
+                fingerprints["stance_sha256"], fingerprints["mjcf_sha256"]
+            ):
+                raise ValueError("pretrained world model uses a different stance or MJCF")
+            pretrained_cfg = pretrained.get("config", {})
+            source_env = EnvConfig(**pretrained_cfg.get("env", {}))
+            for field in ("physics_dt", "control_dt", "action_scale", "action_limit", "filter_hz", "delay_steps", "history", "reward", "domain_randomization"):
+                if getattr(source_env, field) != getattr(env_cfg, field):
+                    raise ValueError(f"pretrained controller differs: {field}")
+            dynamics.load_state_dict(pretrained["dynamics"])
+        wm = WorldModelTrainer(
+            dynamics,
+            cfg.get("wm_lr", 2e-4),
+            cfg.get("grad_clip", 1.0),
+            cfg.get("wm_loss_weights"),
         )
+        nominal_tip = torch.as_tensor(
+            env.reference.nominal_tips, dtype=torch.float32, device=learner_device
+        )
+        bptt = BpttTrainer(
+            actor,
+            critic,
+            dynamics,
+            L,
+            nominal_tip,
+            nominal_height=env.reference.nominal_height,
+            nominal_q=torch.as_tensor(
+                env.reference.reference_q, dtype=torch.float32, device=learner_device
+            ),
+            control_offset=torch.as_tensor(
+                env.reference.control_offset, dtype=torch.float32, device=learner_device
+            ),
+            task=env_cfg.task,
+            version=env_cfg.reward,
+            lift_weight=env_cfg.lift_weight,
+            progress_weight=env_cfg.progress_weight,
+            yaw_weight=env_cfg.yaw_weight,
+            effort_gain=torch.as_tensor(
+                env.reference.base_gain, dtype=torch.float32, device=learner_device
+            ),
+            effort_limit=torch.as_tensor(
+                env.reference.model.actuator_forcerange.copy(),
+                dtype=torch.float32, device=learner_device,
+            ),
+            horizon=cfg.get("horizon", 8),
+            gamma=cfg.get("gamma", 0.99),
+            lam=cfg.get("lam", 0.95),
+            lr=cfg.get("actor_lr", 2e-4),
+            grad_clip=cfg.get("grad_clip", 1.0),
+            reward_config=env_cfg,
+            bootstrap_weight=float(cfg.get("actor_bootstrap_weight", 1.0)),
+            audit_actor_gradients=bool(cfg.get("audit_actor_gradients", False)),
+            bootstrap_grad_ratio=cfg.get("actor_bootstrap_grad_ratio"),
+            physical_critic=physical_critic,
+        )
+        dmo = DmoTrainer(
+            bptt, env_cfg, batch_size=int(cfg.get("actor_batch_size", 8)),
+            backend=backend, sim_device=cfg.get("sim_device", "cuda:0"),
+            probe_protocol=cfg.get("policy_probe_protocol", "replay_short"),
+            probe_scales=tuple(cfg.get("policy_probe_scales", (0., .25, .5, 1.))),
+            probe_graph=bool(cfg.get("policy_probe_graph", False)),
+            probe_steps=cfg.get("policy_probe_steps"),
+            probe_anchors=tuple(cfg.get("policy_probe_anchors", ())),
+            probe_combined=bool(cfg.get("policy_probe_combined", False)),
+        ) if cfg["method"] == "dmo" else None
+        warp_verifier = dmo.warp_verifier if dmo else None
+        if cfg["method"] == "dwm" and cfg.get("policy_probe_protocol") == "warp_progress":
+            if not tensor_mode:
+                raise ValueError("warp_progress requires MuJoCo Warp")
+            from .warp_probe import WarpPolicyVerifier
+
+            warp_verifier = WarpPolicyVerifier(
+                actor, env_cfg, env.device, tuple(cfg.get("policy_probe_scales", (0., .25, .5, 1.))),
+                bool(cfg.get("policy_probe_graph", False)), cfg.get("policy_probe_steps"),
+                tuple(cfg.get("policy_probe_anchors", ())), bool(cfg.get("policy_probe_combined", False)),
+            )
     ppo = PPOTrainer(
-        actor,
-        critic,
-        lr=cfg.get("ppo_lr", 3e-4),
-        gamma=cfg.get("gamma", 0.99),
-        lam=cfg.get("lam", 0.95),
-        clip=cfg.get("ppo_clip", 0.2),
-        entropy=cfg.get("ppo_entropy", 0.005),
-        grad_clip=cfg.get("grad_clip", 1.0),
-    )
+        actor, critic, lr=cfg.get("ppo_lr", 3e-4), gamma=cfg.get("gamma", 0.99),
+        lam=cfg.get("lam", 0.95), clip=cfg.get("ppo_clip", 0.2),
+        entropy=cfg.get("ppo_entropy", 0.005), grad_clip=cfg.get("grad_clip", 1.0),
+        target_kl=cfg.get("ppo_target_kl"), lr_min=cfg.get("ppo_lr_min", 1e-5),
+        lr_max=cfg.get("ppo_lr_max", 1e-2), action_limit=env_cfg.action_limit,
+    ) if is_ppo else None
+    ppo_rollout = PPORollout(
+        torch.as_tensor(obs_np, device=learner_device),
+        torch.as_tensor(state_np, device=learner_device),
+        int(cfg.get("rollout_steps", 24)),
+    ) if is_ppo else None
     replay = make_buffer(
         n, int(cfg.get("replay_capacity", 2048)), env.obs_dim, env.state_dim,
         device=str(learner_device) if tensor_mode else "cpu",
-        nv=env.reference.model.nv,
-    )
+        nv=env.reference.model.nv, with_reward=physical_critic,
+    ) if not is_ppo else None
     historical = None
-    if cfg.get("historical_experience"):
+    if not is_ppo and cfg.get("historical_experience"):
         from .experience import HistoricalReplay
+        manifest = json.loads((Path(cfg["historical_experience"]) / "manifest.json").read_text())
+        if manifest["metadata"].get("config", {}).get("method") == "ppo":
+            raise ValueError("model-based training cannot use experience from a PPO run")
         historical = HistoricalReplay(
             cfg["historical_experience"], int(cfg.get("wm_horizon", 1)), seed=seed,
             expected={key: fingerprints[key] for key in ("stance_sha256", "mjcf_sha256", "dynamics_version")},
         )
     jacobian_pool = None
-    if cfg.get("jacobian_labels"):
+    if not is_ppo and cfg.get("jacobian_labels"):
         with np.load(cfg["jacobian_labels"]) as labels, np.load(cfg["jacobian_experience"]) as experience:
             metadata = json.loads(str(experience["metadata"]))
             if (metadata.get("stance_sha256"), metadata.get("mjcf_sha256")) != (
@@ -736,31 +771,35 @@ def train(
         checkpoint = torch.load(source, map_location="cpu", weights_only=False, mmap=True)
         if backend == "mjlab_warp" and checkpoint.get("execution_metadata", {}).get("warp_contact_aggregation_version") != 2:
             raise ValueError("checkpoint replay uses obsolete Warp contact aggregation")
-        if checkpoint.get("dynamics_version") != DYNAMICS_VERSION:
+        if not is_ppo and checkpoint.get("dynamics_version") != DYNAMICS_VERSION:
             raise ValueError("checkpoint uses incompatible world-model physics; start a new run")
-        old_fingerprints = {k: v for k, v in checkpoint.get("artifact_hashes", {}).items() if k != "config_sha256"}
-        new_fingerprints = {k: v for k, v in fingerprints.items() if k != "config_sha256"}
+        ignored_fingerprints = {"config_sha256", "dynamics_version"} if is_ppo else {"config_sha256"}
+        old_fingerprints = {k: v for k, v in checkpoint.get("artifact_hashes", {}).items()
+                            if k not in ignored_fingerprints}
+        new_fingerprints = {k: v for k, v in fingerprints.items() if k not in ignored_fingerprints}
         if old_fingerprints != new_fingerprints:
             raise ValueError("checkpoint posture, MJCF or configuration hashes differ")
         if not resume_config_compatible(checkpoint["config"], cfg, phase=bool(phase)) or checkpoint["seed"] != seed:
             raise ValueError("resume config or seed mismatch")
         actor.load_state_dict(checkpoint["actor"])
-        if not migrate or checkpoint["config"].get("horizon") == cfg.get("horizon"):
-            bptt.horizon = checkpoint.get("policy_horizon", bptt.horizon)
         critic.load_state_dict(checkpoint["critic"])
-        dynamics.load_state_dict(checkpoint["dynamics"])
-        wm.optimizer.load_state_dict(checkpoint["wm_optimizer"])
-        bptt.actor_optimizer.load_state_dict(checkpoint["actor_optimizer"])
-        bptt.critic_optimizer.load_state_dict(checkpoint["critic_optimizer"])
-        ppo.optimizer.load_state_dict(checkpoint["ppo_optimizer"])
-        ppo.log_std.data.copy_(checkpoint["ppo_log_std"])
-        saved_replay = checkpoint.get("replay_storage")
-        if saved_replay is None:
-            raise ValueError("policy snapshot has no replay; resume a training checkpoint")
-        # Copy into the allocated buffer so loading a large checkpoint does not
-        # allocate a second replay of the same size on the GPU.
-        replay.restore(saved_replay, checkpoint["replay_count"], checkpoint["replay_step"],
-                       checkpoint.get("replay_lane_counts"), migrate=migrate)
+        saved_replay = None
+        if is_ppo:
+            ppo.optimizer.load_state_dict(checkpoint["ppo_optimizer"])
+            with torch.no_grad():
+                ppo.log_std.copy_(checkpoint["ppo_log_std"])
+        else:
+            if not migrate or checkpoint["config"].get("horizon") == cfg.get("horizon"):
+                bptt.horizon = checkpoint.get("policy_horizon", bptt.horizon)
+            dynamics.load_state_dict(checkpoint["dynamics"])
+            wm.optimizer.load_state_dict(checkpoint["wm_optimizer"])
+            bptt.actor_optimizer.load_state_dict(checkpoint["actor_optimizer"])
+            bptt.critic_optimizer.load_state_dict(checkpoint["critic_optimizer"])
+            saved_replay = checkpoint.get("replay_storage")
+            if saved_replay is None:
+                raise ValueError("policy snapshot has no replay; resume a training checkpoint")
+            replay.restore(saved_replay, checkpoint["replay_count"], checkpoint["replay_step"],
+                           checkpoint.get("replay_lane_counts"), migrate=migrate)
         if "env_snapshot" not in checkpoint:
             raise ValueError("checkpoint lacks the physical controller snapshot")
         snapshot = checkpoint["env_snapshot"]
@@ -780,9 +819,8 @@ def train(
         else:
             obs_np, state_np = env.restore(snapshot)
         previous_exploration = checkpoint.get("exploration_state", exploration_state)
-        exploration_state[:common] = previous_exploration[:common]
-        if tensor_mode:
-            exploration_state = torch.as_tensor(exploration_state, device=learner_device)
+        if exploration_state is not None:
+            exploration_state[:common] = previous_exploration[:common]
         torch.set_rng_state(checkpoint["torch_rng"])
         if learner_device.type == "cuda" and checkpoint.get("cuda_rng_states") is not None:
             torch.cuda.set_rng_state_all(checkpoint["cuda_rng_states"])
@@ -797,6 +835,7 @@ def train(
         physical_gradient_steps = checkpoint.get("physical_gradient_steps", 0)
         policy_verification_steps = checkpoint.get("policy_verification_steps", 0)
         actor_updates = checkpoint.get("actor_updates", 0)
+        critic_updates = checkpoint.get("physical_critic_updates", 0)
         evaluation_physical_steps = checkpoint.get("evaluation_physical_steps", 0)
         best_score = checkpoint.get("best_score", float("-inf"))
         control_steps = checkpoint.get("control_steps", physical_steps // previous_n)
@@ -805,11 +844,16 @@ def train(
     else:
         run_id = run_name or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8]
         run_dir = root / run_id
-        run_dir.mkdir(parents=True, exist_ok=False)
+        if managed and (run_dir / "config.json").is_file():
+            prior_config = json.loads((run_dir / "config.json").read_text())
+            if (prior_config["artifact_hashes"]["config_sha256"] != fingerprints["config_sha256"]
+                    or prior_config["seed"] != seed):
+                raise ValueError("existing incomplete run uses a different configuration or seed")
+        run_dir.mkdir(parents=True, exist_ok=managed)
         start_iteration = physical_steps = imagined_steps = evaluation_physical_steps = 0
         physical_gradient_steps = 0
         policy_verification_steps = 0
-        actor_updates = 0
+        actor_updates = critic_updates = 0
         best_score = float("-inf")
         control_steps = 0
     from .experience import atomic_json, provenance
@@ -841,12 +885,16 @@ def train(
         if managed:
             # Adam can keep CPU counters by reference after load_state_dict.
             # Release every mapped storage before Modal reloads its volume.
-            for optimizer in (wm.optimizer, bptt.actor_optimizer, bptt.critic_optimizer, ppo.optimizer):
+            optimizers = (ppo.optimizer,) if is_ppo else (
+                wm.optimizer, bptt.actor_optimizer, bptt.critic_optimizer
+            )
+            for optimizer in optimizers:
                 for state in optimizer.state.values():
                     state.update({key: value.clone() for key, value in state.items()
                                   if isinstance(value, torch.Tensor) and value.device.type == "cpu"})
             del checkpoint, saved_replay, snapshot, previous_exploration
-    (run_dir / "config.json").write_text(json.dumps(dict(config=cfg, seed=seed, artifact_hashes=fingerprints, execution=execution_metadata), indent=2))
+    atomic_json(run_dir / "config.json",
+                dict(config=cfg, seed=seed, artifact_hashes=fingerprints, execution=execution_metadata))
     logs = run_dir / "metrics.jsonl"
     if resume and managed and logs.exists():
         # Modal can persist metrics after the last durable training state.
@@ -873,7 +921,7 @@ def train(
         )
     limits = torch.as_tensor(env.reference.limits, dtype=torch.float32, device=learner_device)
     validation = {}
-    if cfg.get("validation_datasets") and profile_iterations is None:
+    if not is_ppo and cfg.get("validation_datasets") and profile_iterations is None:
         from .experience import HistoricalReplay
 
         expected = {key: fingerprints[key] for key in ("stance_sha256", "mjcf_sha256", "dynamics_version")}
@@ -914,7 +962,6 @@ def train(
     if profile_iterations is not None:
         max_iters = start_iteration + profile_iterations
     max_seconds = float(cfg.get("max_runtime_seconds", 3600))
-    method = cfg["method"]
     if method not in {"dwm", "dmo", "ppo", "wm"}:
         raise ValueError(f"unknown method {method}")
 
@@ -947,7 +994,7 @@ def train(
         start = time.monotonic()
         snapshot_seconds = elapsed()
         stored_replay = None
-        if name == "checkpoint.pt":
+        if replay is not None and name == "checkpoint.pt":
             stored_replay = (replay._storage if replay.num_transitions == replay.buffer_size
                              else replay._storage[:, :replay.num_transitions].clone())
         atomic_save(
@@ -962,26 +1009,15 @@ def train(
                 physical_gradient_steps=physical_gradient_steps,
                 policy_verification_steps=policy_verification_steps,
                 actor_updates=actor_updates,
+                physical_critic_updates=critic_updates,
                 training_seconds=snapshot_seconds,
-                policy_horizon=bptt.horizon,
                 best_score=best_score,
                 actor=actor.state_dict(),
                 critic=critic.state_dict(),
-                dynamics=dynamics.state_dict(),
-                dynamics_version=DYNAMICS_VERSION,
                 artifact_hashes=fingerprints,
-                wm_optimizer=wm.optimizer.state_dict(),
-                actor_optimizer=bptt.actor_optimizer.state_dict(),
-                critic_optimizer=bptt.critic_optimizer.state_dict(),
-                ppo_optimizer=ppo.optimizer.state_dict(),
-                ppo_log_std=ppo.log_std.detach(),
                 checkpoint_kind="training_resume" if name == "checkpoint.pt" else "policy_snapshot",
-                replay_storage=stored_replay,
-                replay_step=replay._step,
-                replay_count=replay.num_transitions,
-                replay_lane_counts=replay._lane_counts if stored_replay is not None else None,
                 control_steps=control_steps,
-                env_snapshot=env.snapshot(),
+                env_snapshot=env.snapshot() if name == "checkpoint.pt" else None,
                 exploration_state=exploration_state,
                 motor_explorer=motor_explorer.state_dict() if motor_explorer else None,
                 historical_rng=historical.rng.bit_generator.state if historical else None,
@@ -990,7 +1026,16 @@ def train(
                 if learner_device.type == "cuda"
                 else None,
                 numpy_rng=np.random.get_state(),
-            ),
+            ) | (dict(ppo_optimizer=ppo.optimizer.state_dict(), ppo_log_std=ppo.log_std.detach())
+                 if is_ppo else dict(
+                     policy_horizon=bptt.horizon, dynamics=dynamics.state_dict(),
+                     dynamics_version=DYNAMICS_VERSION, wm_optimizer=wm.optimizer.state_dict(),
+                     actor_optimizer=bptt.actor_optimizer.state_dict(),
+                     critic_optimizer=bptt.critic_optimizer.state_dict(),
+                     replay_storage=stored_replay, replay_step=replay._step,
+                     replay_count=replay.num_transitions,
+                     replay_lane_counts=replay._lane_counts if stored_replay is not None else None,
+                 )),
             run_dir / name,
         )
         log_timing("checkpoint_serialization", time.monotonic() - start, iteration=iteration,
@@ -1007,7 +1052,9 @@ def train(
     if profile_iterations is not None:
         pass
     elif not resume and not phase:
-        baseline = (evaluate_warp if tensor_mode else evaluate)(actor, cfg, seeds=(1000, 1001, 1002), varied=False)
+        baseline = (evaluate_warp if tensor_mode else evaluate)(
+            actor, evaluation_cfg, seeds=(1000, 1001, 1002), varied=False
+        )
         evaluation_physical_steps += sum(x["physical_steps"] for x in baseline)
         best_score = physical_selection_score(baseline)
         (run_dir / "baseline_evaluation.json").write_text(json.dumps(baseline, indent=2) + "\n")
@@ -1076,7 +1123,7 @@ def train(
                 audit_state.update(approved=pending, score=report["score"])
                 if warp_verifier:
                     warp_verifier.invalidate_references()
-            if not approved:
+            if not approved and not is_ppo:
                 restore_from = prior or "initial_checkpoint.pt"
                 restore_approved_actor(restore_from)
                 audit_state["rollbacks"] = audit_state.get("rollbacks", 0) + 1
@@ -1088,8 +1135,10 @@ def train(
         if schedule:
             name = f"audits/iteration-{max(0, iteration)}-{uuid.uuid4().hex[:8]}.pt"
             started = time.monotonic()
-            atomic_save(dict(actor=actor.state_dict(), actor_optimizer=bptt.actor_optimizer.state_dict(),
-                             config=cfg, iteration=iteration), run_dir / name)
+            snapshot = dict(actor=actor.state_dict(), config=cfg, iteration=iteration)
+            if not is_ppo:
+                snapshot["actor_optimizer"] = bptt.actor_optimizer.state_dict()
+            atomic_save(snapshot, run_dir / name)
             log_timing("audit_snapshot_serialization", time.monotonic() - started, iteration=iteration)
             publish_checkpoint()
             try:
@@ -1104,11 +1153,11 @@ def train(
             publish_checkpoint()
 
     best_actor_state = copy.deepcopy(actor.state_dict())
-    best_actor_optimizer_state = copy.deepcopy(bptt.actor_optimizer.state_dict())
+    best_actor_optimizer_state = copy.deepcopy(bptt.actor_optimizer.state_dict()) if bptt else None
     if resume and (run_dir / "best_checkpoint.pt").exists():
         best_payload = torch.load(run_dir / "best_checkpoint.pt", map_location="cpu", weights_only=False)
         best_actor_state = best_payload["actor"]
-        best_actor_optimizer_state = best_payload["actor_optimizer"]
+        best_actor_optimizer_state = best_payload.get("actor_optimizer")
 
     last_iteration = last_checkpoint_iteration = start_iteration - 1
     training_start = time.monotonic()
@@ -1116,10 +1165,14 @@ def train(
     stop_reason = "iteration_cap"
 
     def set_curriculum(step):
-        env_cfg.lift_weight = bptt.lift_weight = lift_weight_for_steps(cfg, step, 1)
+        env_cfg.lift_weight = lift_weight_for_steps(cfg, step, 1)
+        if bptt:
+            bptt.lift_weight = env_cfg.lift_weight
         if "yaw_start_per_env" in cfg:
             yaw_weight = float(cfg["env"].get("yaw_weight", 0.5))
-            env_cfg.yaw_weight = bptt.yaw_weight = yaw_weight if step >= cfg["yaw_start_per_env"] else 0.
+            env_cfg.yaw_weight = yaw_weight if step >= cfg["yaw_start_per_env"] else 0.
+            if bptt:
+                bptt.yaw_weight = env_cfg.yaw_weight
 
     for iteration in range(start_iteration, max_iters):
         if stop_requested is not None and stop_requested():
@@ -1142,11 +1195,12 @@ def train(
             ))
         audit_seconds = time.monotonic() - audit_started
         set_curriculum(control_steps)
-        if physical_steps < int(cfg.get("normalizer_freeze_steps", 10**12)):
+        if not is_ppo and physical_steps < int(cfg.get("normalizer_freeze_steps", 10**12)):
             if not cfg.get("freeze_actor_normalizer", False):
                 actor.norm.update(torch.as_tensor(obs_np, device=learner_device))
             critic.norm.update(torch.as_tensor(state_np, device=learner_device))
-        rollout = {key: [] for key in ("obs", "state", "action", "logp", "reward", "done")}
+        if ppo_rollout is not None:
+            ppo_rollout.size = 0
         physical_rewards = []
         component_totals = {}
         fingertip_contact_total = 0.0
@@ -1180,15 +1234,14 @@ def train(
                 set_curriculum(control_steps)
             obs_t = torch.as_tensor(obs_np, device=learner_device)
             state_t = torch.as_tensor(state_np, device=learner_device)
-            if method == "ppo" and physical_steps >= cfg.get("warmup_steps", 0):
-                action_t, logp_t = ppo.act(obs_t)
+            if is_ppo:
+                action_t, raw, mean, logp_t = ppo.act(obs_t)
             elif motor_explorer is not None:
                 with torch.no_grad():
                     action_t = motor_explorer.actions(
                         state_t, L, actor(obs_t),
                         warmup=(actor_updates == 0 and physical_steps < warmup_required) or method == "wm",
                     )
-                logp_t = torch.zeros(n, device=learner_device)
             elif method == "wm" or (actor_updates == 0 and physical_steps < warmup_required):
                 warmup_limit = float(cfg.get("warmup_action_limit", 0.15))
                 rho = float(cfg.get("exploration_rho", 0.0))
@@ -1200,7 +1253,6 @@ def train(
                         size=exploration_state.shape
                     ).astype(np.float32) * warmup_limit
                     action_t = torch.as_tensor(np.clip(exploration_state, -warmup_limit, warmup_limit), device=learner_device)
-                logp_t = torch.zeros(n, device=learner_device)
             else:
                 with torch.no_grad():
                     action_t = actor(obs_t)
@@ -1211,13 +1263,13 @@ def train(
                         ).astype(np.float32)
                         exploration_state = rho * exploration_state + np.sqrt(1 - rho**2) * noise * float(cfg["exploration_std"])
                         action_t = torch.clamp(action_t + torch.as_tensor(exploration_state, device=learner_device), -1, 1)
-                logp_t = torch.zeros(n, device=learner_device)
-            if backend == "mjlab_warp":
-                warmstart = env.sim.data.qacc_warmstart.clone().to(replay.device)
-                env_steps = env.steps.clone().to(replay.device)
-            else:
-                warmstart = torch.as_tensor(np.stack([e.data.qacc_warmstart for e in env.envs]).copy())
-                env_steps = torch.as_tensor(np.array([e.steps for e in env.envs], dtype=np.int32))
+            if not is_ppo:
+                if backend == "mjlab_warp":
+                    warmstart = env.sim.data.qacc_warmstart.clone().to(replay.device)
+                    env_steps = env.steps.clone().to(replay.device)
+                else:
+                    warmstart = torch.as_tensor(np.stack([e.data.qacc_warmstart for e in env.envs]).copy())
+                    env_steps = torch.as_tensor(np.array([e.steps for e in env.envs], dtype=np.int32))
             if tensor_mode:
                 next_obs, next_state, reward_np, terminated, truncated, infos = env.step(
                     action_t.detach(), tensor=True
@@ -1226,39 +1278,32 @@ def train(
                 next_obs, next_state, reward_np, terminated, truncated, infos = env.step(
                     action_t.detach().cpu().numpy()
                 )
-            train_reward = reward_np.clone() if tensor_mode else reward_np.copy()
-            if method == "ppo" and truncated.any():
+            if is_ppo:
                 with torch.no_grad():
-                    bootstrap = critic(
-                        torch.as_tensor(next_state[truncated], device=learner_device)
+                    ppo_rollout.append(
+                        obs=obs_t, state=state_t, raw=raw, mean=mean, logp=logp_t,
+                        reward=torch.as_tensor(reward_np, device=learner_device),
+                        successor=critic(torch.as_tensor(next_state, device=learner_device)),
+                        terminated=torch.as_tensor(terminated, device=learner_device),
+                        truncated=torch.as_tensor(truncated, device=learner_device),
                     )
-                train_reward[truncated] += cfg.get("gamma", 0.99) * bootstrap.cpu().numpy()
-            td = TensorDict(
-                dict(
-                    state=state_t.detach() if tensor_mode else state_t.detach().cpu(),
-                    next_state=next_state.detach() if tensor_mode else torch.as_tensor(next_state.copy()),
-                    obs=obs_t.detach() if tensor_mode else obs_t.detach().cpu(),
-                    action=action_t.detach() if tensor_mode else action_t.detach().cpu(),
-                    warmstart=warmstart,
-                    env_steps=env_steps,
-                    terminated=torch.as_tensor(terminated),
-                    truncated=torch.as_tensor(truncated),
-                ),
-                batch_size=[n],
-            )
-            replay.insert(td)
-            for key, val in zip(
-                rollout,
-                (
-                    obs_t,
-                    state_t,
-                    action_t,
-                    logp_t,
-                    torch.as_tensor(train_reward, device=learner_device),
-                    torch.as_tensor(terminated | truncated, device=learner_device),
-                ),
-            ):
-                rollout[key].append(val)
+            else:
+                td = TensorDict(
+                    dict(
+                        state=state_t.detach() if tensor_mode else state_t.detach().cpu(),
+                        next_state=next_state.detach() if tensor_mode else torch.as_tensor(next_state.copy()),
+                        obs=obs_t.detach() if tensor_mode else obs_t.detach().cpu(),
+                        action=action_t.detach() if tensor_mode else action_t.detach().cpu(),
+                        warmstart=warmstart,
+                        env_steps=env_steps,
+                        terminated=torch.as_tensor(terminated),
+                        truncated=torch.as_tensor(truncated),
+                    ),
+                    batch_size=[n],
+                )
+                if physical_critic:
+                    td["reward"] = torch.as_tensor(reward_np, device=replay.device)
+                replay.insert(td)
             if tensor_mode:
                 physical_rewards.append(reward_np.detach())
                 contacts = next_state[:, L.contact]
@@ -1310,12 +1355,14 @@ def train(
             if motor_explorer is not None:
                 motor_explorer.reset(done_mask)
             if tensor_mode:
-                exploration_state.masked_fill_(done_mask[:, None], 0)
+                if exploration_state is not None:
+                    exploration_state.masked_fill_(done_mask[:, None], 0)
                 reset = env.reset_done(done_mask, tensor=True, skip_empty=True)
                 if reset is not None:
                     next_obs, next_state = reset
             elif done_mask.any():
-                exploration_state[done_mask] = 0
+                if exploration_state is not None:
+                    exploration_state[done_mask] = 0
                 reset_obs, reset_state = env.reset_done(done_mask)
                 next_obs[done_mask], next_state[done_mask] = reset_obs[done_mask], reset_state[done_mask]
             obs_np, state_np = next_obs, next_state
@@ -1393,26 +1440,19 @@ def train(
             "gpu_memory_total_bytes": gpu_total_bytes,
             "peak_torch_gpu_bytes": peak_torch_gpu_bytes,
         }
-        if method == "ppo" and physical_steps > cfg.get("warmup_steps", 0):
+        if is_ppo:
             policy_start = time.monotonic()
-            batch = {k: torch.stack(v) for k, v in rollout.items()}
-            stats.update(
-                ppo.update(
-                    batch["obs"],
-                    batch["state"],
-                    batch["action"],
-                    batch["logp"],
-                    batch["reward"],
-                    batch["done"].float(),
-                    torch.as_tensor(state_np, device=learner_device),
-                    epochs=cfg.get("ppo_epochs", 5),
-                )
-            )
+            stats.update(ppo.update(
+                ppo_rollout.batch(), epochs=cfg.get("ppo_epochs", 5),
+                minibatches=cfg.get("ppo_minibatches", 4),
+                update_norm=physical_steps <= int(cfg.get("normalizer_freeze_steps", 10**12)),
+            ))
             actor_updates += 1
             stats["actor_updates"] = actor_updates
             stats["policy_optimization_seconds"] = time.monotonic() - policy_start
         elif (method in {"dwm", "dmo", "wm"}
-              and (physical_steps >= warmup_required or actor_updates > 0)
+              and (physical_steps >= warmup_required or actor_updates > 0
+                   or (physical_critic and cfg.get("dwm_learn_during_warmup", True)))
               and replay.num_transitions >= int(cfg.get("wm_horizon", 1))):
             wm_start = time.monotonic()
             replay_sampling_seconds = 0.0
@@ -1458,7 +1498,19 @@ def train(
                 )
             stats["world_model_optimization_seconds"] = time.monotonic() - wm_start
             stats["replay_sampling_seconds"] = replay_sampling_seconds
-            if method in {"dwm", "dmo"}:
+            if physical_critic:
+                critic_start = time.monotonic()
+                critic_horizon = min(replay.num_transitions, int(cfg.get("dwm_critic_horizon", 16)))
+                critic_window = replay.sample(critic_horizon, int(cfg.get("dwm_critic_batch_size", 256)))
+                stats["physical_critic_loss"] = bptt.fit_physical_critic(critic_window.to(learner_device))
+                critic_updates += 1
+                stats["physical_critic_updates"] = critic_updates
+                stats["physical_critic_seconds"] = time.monotonic() - critic_start
+            actor_ready = not physical_critic or (
+                physical_steps >= warmup_required
+                and critic_updates >= int(cfg.get("dwm_critic_warmup_updates", 0))
+            )
+            if method in {"dwm", "dmo"} and actor_ready:
                 expected = int(cfg.get("actor_batch_size", 32)) * int(cfg.get("horizon", 8))
                 if method == "dmo" or imagined_steps + expected <= max_imagined:
                     policy_start = time.monotonic()
@@ -1488,6 +1540,10 @@ def train(
                         if warp_verifier is not None:
                             previous_actor = copy.deepcopy(actor.state_dict())
                             previous_optimizer = copy.deepcopy(bptt.actor_optimizer.state_dict())
+                        ramp = max(1, int(cfg.get("actor_bootstrap_ramp_updates", 1)))
+                        bptt.bootstrap_weight = float(cfg.get("actor_bootstrap_weight", 1.)) * min(
+                            1., (actor_updates + 1) / ramp
+                        )
                         stats.update(bptt.update(initial_state, initial_obs, limits))
                         if warp_verifier is not None:
                             stats.update(warp_verifier.verify(
@@ -1504,9 +1560,14 @@ def train(
                     stats["policy_optimization_seconds"] = time.monotonic() - policy_start
                     stats["actor_updates_per_second"] = 1 / max(stats["policy_optimization_seconds"], 1e-9)
         improved = False
-        if profile_iterations is None and iteration % int(cfg.get("evaluation_interval", 10)) == 0:
+        if (
+            (profile_iterations is None and iteration % int(cfg.get("evaluation_interval", 10)) == 0)
+            or (profile_full_io and iteration == max_iters - 1)
+        ):
             eval_start = time.monotonic()
-            stats["evaluation"] = (evaluate_warp if tensor_mode else evaluate)(actor, cfg, seeds=(1000, 1001, 1002), varied=False)
+            stats["evaluation"] = (evaluate_warp if tensor_mode else evaluate)(
+                actor, evaluation_cfg, seeds=(1000, 1001, 1002), varied=False
+            )
             evaluation_physical_steps += sum(x["physical_steps"] for x in stats["evaluation"])
             stats["evaluation_physical_steps"] = evaluation_physical_steps
             stats["total_physical_interactions"] = total_physical_interactions()
@@ -1516,9 +1577,10 @@ def train(
             if score > best_score:
                 best_score = score
                 improved = True
-                save_checkpoint(iteration, "best_checkpoint.pt", publish=not managed)
+                if not profile_full_io:
+                    save_checkpoint(iteration, "best_checkpoint.pt", publish=not managed)
                 best_actor_state = copy.deepcopy(actor.state_dict())
-                best_actor_optimizer_state = copy.deepcopy(bptt.actor_optimizer.state_dict())
+                best_actor_optimizer_state = copy.deepcopy(bptt.actor_optimizer.state_dict()) if bptt else None
             elif method == "dmo" and cfg.get("rollback_to_best", False) and score < best_score - 0.02:
                 actor.load_state_dict(best_actor_state)
                 bptt.actor_optimizer.load_state_dict(best_actor_optimizer_state)
@@ -1531,7 +1593,8 @@ def train(
                     bptt.horizon = min(int(cfg.get("max_horizon", 32)), 16)
                 elif speed >= 0.002:
                     bptt.horizon = min(int(cfg.get("max_horizon", 32)), 8)
-            stats["policy_horizon"] = bptt.horizon
+            if bptt:
+                stats["policy_horizon"] = bptt.horizon
         if method == "dmo" and iteration >= int(cfg.get("horizon_32_after_iteration", 10**12)):
             bptt.horizon = min(32, int(cfg.get("max_horizon", 32)))
         hourly_rate = cfg.get("gpu_hourly_rate_usd") or os.environ.get("WUJI_GPU_HOURLY_RATE")
@@ -1588,6 +1651,8 @@ def train(
             stop_reason = "memory_limit"
             break
     if profile_iterations is not None:
+        if profile_full_io:
+            save_checkpoint(last_iteration)
         atomic_save(dict(actor=actor.state_dict(), config=cfg, iteration=last_iteration),
                     run_dir / "final_checkpoint.pt")
         return run_dir
@@ -1614,7 +1679,7 @@ def train(
     # Held-out fixed-protocol evaluation, independent of checkpoint selection.
     evaluation_fn = evaluate_warp if tensor_mode else evaluate
 
-    final_cfg = copy.deepcopy(cfg)
+    final_cfg = copy.deepcopy(evaluation_cfg)
     final_cfg["env"].update(task="forward", command=[0.05, 0.0, 0.0], episode_seconds=20.0)
     final_evaluation = evaluation_fn(
         actor, final_cfg, seeds=(31000, 31001, 31002), varied=False, detailed=True,
