@@ -13,6 +13,7 @@ The [project README](../README.md) is the public overview. These notes contain t
 | Components and data flow | [Architecture](ARCHITECTURE.md) |
 | World model and diagnostics | [World model](WORLD_MODEL.md) |
 | Actor training | [BPTT training](BPTT_TRAINING.md) |
+| PPO gait metrics and F60 refinement | [PPO locomotion audit](PPO_LOCOMOTION.md) |
 | Rewards | [Reward design](REWARD_DESIGN.md) |
 | Experiments and evaluation | [Experiments](EXPERIMENTS.md) |
 | Cloud setup | [Modal setup](MODAL_SETUP.md) |

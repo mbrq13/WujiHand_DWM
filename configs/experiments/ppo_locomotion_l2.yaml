@@ -1,0 +1,4 @@
+extends: ppo_locomotion_baseline.yaml
+lift_weight_final: 1.25
+env:
+  lift_weight: 12.5

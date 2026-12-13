@@ -12,7 +12,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from .campaign import (
-    APP, TERMINAL, VOLUME, campaign_path, campaign_worker, settings_digest, validate_request,
+    APP, TERMINAL, VOLUME, campaign_call_options, campaign_path, campaign_worker,
+    settings_digest, validate_request,
 )
 
 
@@ -50,7 +51,7 @@ def inspect_campaign(volume, path):
             report = read_remote(volume, path + "/run/" + report_path)
             if report is not None:
                 audit["inbox_result"] = {
-                    key: report[key] for key in ("checkpoint", "score", "passed") if key in report
+                    key: report[key] for key in ("checkpoint", "score", "passed", "quality_selection_key") if key in report
                 }
         status["cpu_audit"] = audit
     if read_remote(volume, path + "/stop-" + request["epoch"] + ".json") is not None:
@@ -109,12 +110,59 @@ def submit(modal, volume, path, args, *, prior=None):
             settings = yaml.safe_load(b"".join(volume.read_file(remote_path.as_posix())))
         else:
             settings = load_config(args.config)
+        if args.operation == "refine":
+            import re
+            from hashlib import sha256
+
+            from .ppo_refinement import refinement_config
+
+            source_path = campaign_path(args.source_campaign)
+            source_request, source_status = inspect_campaign(volume, source_path)
+            if source_request.get("method") != "ppo" or source_status["state"] not in TERMINAL:
+                raise ValueError("refinement source must be a stopped or completed PPO campaign")
+            selected = args.source_checkpoint or source_status.get("cpu_audit", {}).get("approved")
+            if not selected:
+                raise ValueError("refinement source lacks a CPU-approved actor")
+            if selected not in {"cpu_best_checkpoint.pt", "final_checkpoint.pt", "checkpoint.pt",
+                                "cpu_best_quality_checkpoint.pt", "best_checkpoint.pt"} and not re.fullmatch(
+                r"audits/iteration-\d+-[0-9a-f]{8}\.pt", selected
+            ):
+                raise ValueError("invalid source checkpoint name")
+            source_run = f"{source_path}/run"
+            source_config = read_remote(volume, f"{source_run}/config.json")
+            source_meta = source_status["checkpoint"]
+            if not source_meta or source_config["config"]["method"] != "ppo":
+                raise ValueError("refinement source lacks effective PPO configuration or counters")
+            source_steps, remainder = divmod(
+                source_meta["physical_steps"], source_config["config"]["num_envs"]
+            )
+            if remainder:
+                raise ValueError("invalid PPO source control step count")
+            digest = sha256()
+            source_steps += source_config["config"].get("ppo_initialize", {}).get("control_steps", 0)
+            remote_checkpoint = f"{source_run}/{selected}"
+            for block in volume.read_file(remote_checkpoint):
+                digest.update(block)
+            settings = refinement_config(
+                settings, f"/results/{remote_checkpoint}", digest.hexdigest(),
+                source_steps, source_config["artifact_hashes"], log_std=args.log_std,
+                actor_lr=args.actor_lr,
+            )
+            settings["ppo_initialize"].update(
+                source_campaign=args.source_campaign, source_seed=source_request["seed"],
+            )
+        if args.max_iterations is not None:
+            if args.max_iterations <= 0:
+                raise ValueError("max iterations must be positive")
+            settings = settings | {"max_iterations": args.max_iterations}
         request.update(method=settings["method"], settings=settings,
                        settings_sha256=settings_digest(settings))
     validate_request(request)
     write_remote(volume, {path + "/request.json": request}, force=prior is not None)
     submitted_at = time.time()
-    call = modal.Function.from_name(APP, campaign_worker(request)).spawn(campaign=args.name, epoch=epoch)
+    call = modal.Function.from_name(APP, campaign_worker(request)).spawn(
+        campaign=args.name, epoch=epoch, **campaign_call_options(request)
+    )
     write_remote(volume, {path + f"/submission-{epoch}.json": {
         "call_id": call.object_id, "submitted_at": submitted_at,
     }})
@@ -122,22 +170,44 @@ def submit(modal, volume, path, args, *, prior=None):
 
 
 def download_run(volume, path, status, destination, checkpoint):
-    checkpoint_name = (
-        "cpu_best_checkpoint.pt"
-        if checkpoint == "cpu" or (
-            checkpoint == "best" and status.get("cpu_audit", {}).get("approved")
+    audit = status.get("cpu_audit", {})
+    pending = audit.get("pending")
+    inbox = audit.get("inbox_result", {})
+    source_override = None
+    selected = None
+    if checkpoint == "quality":
+        selected = audit.get("quality_approved")
+        key = inbox.get("quality_selection_key")
+        if pending and key is not None and (selected is None or key > audit["quality_key"]):
+            selected = source_override = pending
+        if selected is None:
+            raise ValueError("there is no CPU-audited actor eligible for quality selection")
+        checkpoint_name = "cpu_best_quality_checkpoint.pt"
+    elif checkpoint in {"cpu", "best"}:
+        selected = audit.get("approved")
+        if pending and inbox.get("passed") and (
+            selected is None or inbox["score"] > audit["score"]
+        ):
+            selected = source_override = pending
+        checkpoint_name = (
+            "cpu_best_checkpoint.pt" if selected or checkpoint == "cpu" else "best_checkpoint.pt"
         )
-        else f"{checkpoint}_checkpoint.pt"
-    )
+    else:
+        checkpoint_name = f"{checkpoint}_checkpoint.pt"
     files = [checkpoint_name, "config.json", "metrics.jsonl", "infrastructure_timings.jsonl",
              "cpu_audit_state.json", "checkpoint_meta.json", "segment.json"]
+    destinations = [(name, source_override if i == 0 and source_override else name)
+                    for i, name in enumerate(files)]
+    if selected:
+        destinations.append((checkpoint_name.replace(".pt", ".audit.json"),
+                             Path(selected).with_suffix(".json").as_posix()))
     destination.mkdir(parents=True, exist_ok=True)
     downloaded = []
-    for i, name in enumerate(files):
+    for i, (name, source) in enumerate(destinations):
         with tempfile.NamedTemporaryFile(dir=destination, delete=False) as stream:
             staged = Path(stream.name)
             try:
-                for chunk in volume.read_file(f"{path}/run/{name}"):
+                for chunk in volume.read_file(f"{path}/run/{source}"):
                     stream.write(chunk)
                 stream.close()
                 staged.replace(destination / name)
@@ -148,7 +218,8 @@ def download_run(volume, path, status, destination, checkpoint):
             finally:
                 staged.unlink(missing_ok=True)
         downloaded.append(name)
-    return {"run": str(destination), "checkpoint": checkpoint_name, "files": downloaded}
+    return {"run": str(destination), "checkpoint": checkpoint_name,
+            "source_checkpoint": selected or checkpoint_name, "files": downloaded}
 
 
 def archive_experience(volume, name, destination, repo):
@@ -199,25 +270,32 @@ def archive_experience(volume, name, destination, repo):
 
 def add_commands(parser):
     sub = parser.add_subparsers(dest="operation", required=True)
-    for operation in ("start", "resume", "recover", "status", "stop", "evaluate", "download",
+    for operation in ("start", "refine", "resume", "recover", "status", "stop", "evaluate", "download",
                       "collect", "publish"):
         command = sub.add_parser(operation)
         command.add_argument("name")
-        if operation in {"start", "resume"}:
+        if operation in {"start", "refine", "resume"}:
             command.add_argument(
                 "--hours", type=float, required=True, help="additional training hours"
             )
             command.add_argument("--segment-minutes", type=float, default=360)
             command.add_argument("--checkpoint-minutes", type=float, default=10)
-        if operation == "start":
-            command.add_argument("--config", default="h100_campaign")
+        if operation in {"start", "refine"}:
+            command.add_argument("--config", default="h100_campaign" if operation == "start"
+                                 else "ppo_locomotion_f60")
             command.add_argument("--seed", type=int, default=43)
+            command.add_argument("--max-iterations", type=int, help="cap training updates in the new campaign")
+        if operation == "refine":
+            command.add_argument("--source-campaign", required=True)
+            command.add_argument("--source-checkpoint", help="defaults to the CPU-approved actor")
+            command.add_argument("--log-std", type=float, default=-2.0)
+            command.add_argument("--actor-lr", type=float, default=1e-6)
         if operation == "status":
             command.add_argument("--watch", action="store_true")
         if operation == "evaluate":
             command.add_argument("--checkpoint", choices=("best", "final"), default="best")
         if operation == "download":
-            command.add_argument("--checkpoint", choices=("best", "cpu", "final"), default="best")
+            command.add_argument("--checkpoint", choices=("best", "cpu", "final", "quality"), default="best")
             command.add_argument("--output", type=Path, required=True)
         if operation == "collect":
             command.add_argument("--config", default="motor_h100_pilot")
@@ -235,7 +313,7 @@ def run_command(args):
     volume = modal.Volume.from_name(VOLUME, create_if_missing=False)
     path = campaign_path(args.name)
     operation = args.operation
-    if operation == "start":
+    if operation in {"start", "refine"}:
         result = submit(modal, volume, path, args)
     elif operation == "collect":
         from .runner import load_config
@@ -291,7 +369,7 @@ def run_command(args):
             epoch = request["epoch"]
             submitted_at = time.time()
             call = modal.Function.from_name(APP, campaign_worker(request)).spawn(
-                campaign=args.name, epoch=epoch, ordinal=ordinal
+                campaign=args.name, epoch=epoch, ordinal=ordinal, **campaign_call_options(request)
             )
             write_remote(volume, {path + f"/submission-{epoch}.json": {
                 "call_id": call.object_id, "submitted_at": submitted_at,

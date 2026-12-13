@@ -88,7 +88,7 @@ def check(
         volume.reload()
         root = Path("/results")
         run = root / evaluation_run
-        known = {"best_checkpoint.pt", "final_checkpoint.pt", "checkpoint.pt", "cpu_best_checkpoint.pt"}
+        known = {"best_checkpoint.pt", "final_checkpoint.pt", "checkpoint.pt", "cpu_best_checkpoint.pt", "cpu_best_quality_checkpoint.pt"}
         valid = bool(re.fullmatch(r"audits/iteration-\d+-[0-9a-f]{8}\.pt", checkpoint)) if audit else checkpoint in known
         if not run.resolve().is_relative_to(root.resolve()) or not valid:
             raise ValueError("invalid checkpoint location")
@@ -97,10 +97,22 @@ def check(
         cfg["env"].update(task="forward", command=[0.05, 0.0, 0.0], episode_seconds=20.0)
         if cfg.get("fixed_forward_evaluation"):
             cfg["env"]["domain_randomization"] = False
-        result = evaluate(actor, cfg, seeds=(31000, 31001, 31002), varied=False, detailed=True)
+        quality_key = None
+        seeds = (31000, 31001, 31002)
+        if cfg.get("ppo_locomotion_quality"):
+            from wuji_dwm.locomotion_quality import evaluate_checkpoint_config, quality_selection_key, rollout_cpu
+
+            payload = torch.load(run / checkpoint, map_location="cpu", weights_only=False, mmap=True)
+            cfg = evaluate_checkpoint_config(cfg, payload)
+            del payload
+            result = [rollout_cpu(actor, cfg, seed)[0] for seed in seeds]
+            quality_key = quality_selection_key(result)
+        else:
+            result = evaluate(actor, cfg, seeds=seeds, varied=False, detailed=True)
         if audit:
             audit_result = dict(
                 checkpoint=checkpoint, episodes=result, score=physical_selection_score(result),
+                quality_selection_key=quality_key,
                 passed=all(row["completed_episode"] and not row["fell"]
                            and not row["forbidden_contact_steps"] for row in result),
             )
@@ -514,8 +526,9 @@ def train(
     image=image, timeout=86400, volumes={"/results": volume}, gpu="H100!", max_containers=1,
     retries=modal.Retries(max_retries=2, initial_delay=10), secrets=wandb_secrets,
 )
-def train_ppo(campaign: str, epoch: str, ordinal: int = 0):
-    return _train_run(None, 0, None, campaign, epoch, ordinal, expected_method="ppo")
+def train_ppo(campaign: str, epoch: str, ordinal: int = 0, locomotion_protocol: bool = False):
+    return _train_run(None, 0, None, campaign, epoch, ordinal, expected_method="ppo",
+                      locomotion_protocol=locomotion_protocol)
 
 
 @app.function(
@@ -526,7 +539,8 @@ def train_dwm(campaign: str, epoch: str, ordinal: int = 0):
     return _train_run(None, 0, None, campaign, epoch, ordinal, expected_method="dwm")
 
 
-def _train_run(config, seed, resume, campaign, epoch, ordinal, expected_method=None):
+def _train_run(config, seed, resume, campaign, epoch, ordinal, expected_method=None,
+               locomotion_protocol=False):
     import json
 
     import numpy as np
@@ -539,7 +553,10 @@ def _train_run(config, seed, resume, campaign, epoch, ordinal, expected_method=N
 
     frozen = None
     if campaign is not None:
-        from wuji_dwm.campaign import APP, campaign_path, campaign_worker, read_json, run_segment, validate_request
+        from wuji_dwm.campaign import (
+            APP, campaign_call_options, campaign_path, campaign_worker, read_json, run_segment,
+            validate_request,
+        )
 
         volume.reload()
         request = read_json(Path("/results") / campaign_path(campaign) / "request.json")
@@ -548,6 +565,9 @@ def _train_run(config, seed, resume, campaign, epoch, ordinal, expected_method=N
         validate_request(request)
         config = request["config"]
         frozen = request.get("settings")
+        call_options = campaign_call_options(request)
+        if bool(call_options) != locomotion_protocol:
+            raise ValueError("worker invocation does not match the frozen PPO locomotion protocol")
         worker = "train" if expected_method is None else f"train_{expected_method}"
         if campaign_worker(request) != worker:
             raise ValueError("campaign belongs to a different Modal worker")
@@ -646,7 +666,7 @@ def _train_run(config, seed, resume, campaign, epoch, ordinal, expected_method=N
         def enqueue(name, request_epoch, segment):
             return (
                 modal.Function.from_name(APP, worker)
-                .spawn(campaign=name, epoch=request_epoch, ordinal=segment)
+                .spawn(campaign=name, epoch=request_epoch, ordinal=segment, **call_options)
                 .object_id
             )
 

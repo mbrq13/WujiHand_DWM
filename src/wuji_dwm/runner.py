@@ -61,12 +61,23 @@ def artifact_hashes(cfg):
 
 
 def load_config(name):
-    import yaml
-
     path = Path(name)
     if not path.exists() and not path.is_absolute() and path.parent == Path("."):
         path = ROOT / "configs/experiments" / (name if path.suffix else f"{name}.yaml")
-    return yaml.safe_load(path.read_text())
+    return _load_config_path(path.resolve(), ())
+
+
+def _load_config_path(path, ancestors):
+    import yaml
+
+    if path in ancestors:
+        raise ValueError(f"cyclic configuration inheritance: {path}")
+    settings = yaml.safe_load(path.read_text())
+    parent = settings.pop("extends", None)
+    if parent is None:
+        return settings
+    base = _load_config_path((path.parent / parent).resolve(), (*ancestors, path))
+    return (base | settings) | {"env": base["env"] | settings.get("env", {})}
 
 
 def atomic_save(payload, path):
@@ -511,12 +522,14 @@ def train(
     method = cfg["method"]
     is_ppo = method == "ppo"
     physical_critic = method == "dwm" and bool(cfg.get("dwm_physical_critic", False))
+    if cfg.get("ppo_initialize") and not is_ppo:
+        raise ValueError("actor-only PPO initialization requires method: ppo")
     if is_ppo:
         cfg.setdefault("ppo_action_distribution", "tanh_normal")
         if cfg["ppo_action_distribution"] != "tanh_normal":
             raise ValueError("PPO training requires the tanh-normal action distribution")
         if cfg.get("pretrained_actor") or cfg.get("resume_phase"):
-            raise ValueError("PPO starts from scratch or resumes its own training checkpoint")
+            raise ValueError("use explicit ppo_initialize for actor-only PPO transfer")
         if cfg.get("warmup_steps", 0):
             raise ValueError("PPO requires on-policy samples from the first rollout")
     phase = cfg.get("resume_phase") if resume is None else None
@@ -536,6 +549,8 @@ def train(
     np.random.seed(seed)
     t0 = time.monotonic()
     env_cfg = EnvConfig(**cfg["env"])
+    if not is_ppo and (env_cfg.body_tilt_weight or env_cfg.pad_tilt_weight):
+        raise ValueError("the optional physical posture rewards are available for PPO training")
     n = int(cfg["num_envs"])
     backend = cfg.get("sim_backend", "cpu")
     if backend == "cpu":
@@ -711,7 +726,21 @@ def train(
         entropy=cfg.get("ppo_entropy", 0.005), grad_clip=cfg.get("grad_clip", 1.0),
         target_kl=cfg.get("ppo_target_kl"), lr_min=cfg.get("ppo_lr_min", 1e-5),
         lr_max=cfg.get("ppo_lr_max", 1e-2), action_limit=env_cfg.action_limit,
+        critic_lr=cfg.get("ppo_critic_lr"),
     ) if is_ppo else None
+    refinement = None
+    ppo_curriculum_offset = 0
+    if is_ppo and cfg.get("ppo_initialize"):
+        ppo_curriculum_offset = int(cfg["ppo_initialize"]["control_steps"])
+        if ppo_curriculum_offset < 0:
+            raise ValueError("PPO curriculum offset must be nonnegative")
+        if not resume:
+            from .ppo_refinement import load_initial_actor
+
+            # PPOTrainer initializes normalizer buffers, so transfer after construction.
+            refinement = load_initial_actor(actor, cfg, fingerprints)
+            with torch.no_grad():
+                ppo.log_std.fill_(cfg["ppo_initialize"]["log_std"])
     ppo_rollout = PPORollout(
         torch.as_tensor(obs_np, device=learner_device),
         torch.as_tensor(state_np, device=learner_device),
@@ -859,6 +888,17 @@ def train(
     from .experience import atomic_json, provenance
     from .campaign import read_json
     execution_metadata = provenance(cfg, seed, backend)
+    if is_ppo and cfg.get("ppo_initialize"):
+        execution_metadata["ppo_initialization"] = (
+            checkpoint["execution_metadata"]["ppo_initialization"] if resume else refinement
+        )
+        from .locomotion_quality import evaluate_checkpoint_config
+
+        weights = evaluate_checkpoint_config(cfg, {"control_steps": 0})["env"]
+        execution_metadata["ppo_initialization"].update(
+            initial_lift_weight=weights["lift_weight"],
+            initial_yaw_weight=weights.get("yaw_weight", 0.),
+        )
     if resume or phase:
         execution_metadata["resume_budget_changes"] = {
             key: {"previous": checkpoint["config"].get(key), "current": cfg.get(key)}
@@ -1049,11 +1089,18 @@ def train(
         if name == "checkpoint.pt":
             committed_seconds = snapshot_seconds
 
+    def current_evaluation_config():
+        if is_ppo and (cfg.get("ppo_initialize") or cfg.get("ppo_locomotion_quality")):
+            from .locomotion_quality import evaluate_checkpoint_config
+
+            return evaluate_checkpoint_config(evaluation_cfg, {"control_steps": control_steps})
+        return evaluation_cfg
+
     if profile_iterations is not None:
         pass
     elif not resume and not phase:
         baseline = (evaluate_warp if tensor_mode else evaluate)(
-            actor, evaluation_cfg, seeds=(1000, 1001, 1002), varied=False
+            actor, current_evaluation_config(), seeds=(1000, 1001, 1002), varied=False
         )
         evaluation_physical_steps += sum(x["physical_steps"] for x in baseline)
         best_score = physical_selection_score(baseline)
@@ -1123,6 +1170,15 @@ def train(
                 audit_state.update(approved=pending, score=report["score"])
                 if warp_verifier:
                     warp_verifier.invalidate_references()
+            quality = report.get("quality_selection_key") if is_ppo else None
+            if quality is not None and (
+                "quality_key" not in audit_state or quality > audit_state["quality_key"]
+            ):
+                quality_best = run_dir / "cpu_best_quality_checkpoint.pt"
+                staged = quality_best.with_suffix(".tmp")
+                shutil.copyfile(run_dir / pending, staged)
+                os.replace(staged, quality_best)
+                audit_state.update(quality_approved=pending, quality_key=quality)
             if not approved and not is_ppo:
                 restore_from = prior or "initial_checkpoint.pt"
                 restore_approved_actor(restore_from)
@@ -1152,6 +1208,9 @@ def train(
             atomic_json(audit_path, audit_state)
             publish_checkpoint()
 
+    if refinement is not None and audit_checkpoint and not audit_state.get("pending"):
+        audit_policy(-1, schedule=True)
+
     best_actor_state = copy.deepcopy(actor.state_dict())
     best_actor_optimizer_state = copy.deepcopy(bptt.actor_optimizer.state_dict()) if bptt else None
     if resume and (run_dir / "best_checkpoint.pt").exists():
@@ -1165,6 +1224,7 @@ def train(
     stop_reason = "iteration_cap"
 
     def set_curriculum(step):
+        step += ppo_curriculum_offset
         env_cfg.lift_weight = lift_weight_for_steps(cfg, step, 1)
         if bptt:
             bptt.lift_weight = env_cfg.lift_weight
@@ -1566,7 +1626,7 @@ def train(
         ):
             eval_start = time.monotonic()
             stats["evaluation"] = (evaluate_warp if tensor_mode else evaluate)(
-                actor, evaluation_cfg, seeds=(1000, 1001, 1002), varied=False
+                actor, current_evaluation_config(), seeds=(1000, 1001, 1002), varied=False
             )
             evaluation_physical_steps += sum(x["physical_steps"] for x in stats["evaluation"])
             stats["evaluation_physical_steps"] = evaluation_physical_steps
@@ -1679,7 +1739,7 @@ def train(
     # Held-out fixed-protocol evaluation, independent of checkpoint selection.
     evaluation_fn = evaluate_warp if tensor_mode else evaluate
 
-    final_cfg = copy.deepcopy(evaluation_cfg)
+    final_cfg = copy.deepcopy(current_evaluation_config())
     final_cfg["env"].update(task="forward", command=[0.05, 0.0, 0.0], episode_seconds=20.0)
     final_evaluation = evaluation_fn(
         actor, final_cfg, seeds=(31000, 31001, 31002), varied=False, detailed=True,

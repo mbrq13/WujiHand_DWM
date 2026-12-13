@@ -137,6 +137,8 @@ class MjlabVectorEnv:
             self.reference.nominal_tips, dtype=torch.float32, device=self.device
         )
         self.footprint_axes = self.nominal_tips.new_tensor(cfg.footprint_axes)
+        if cfg.pad_tilt_weight:
+            self.pad_axes = self.nominal_tips.new_tensor(self.reference.pad_axes)
         self.obs_dim = self.reference.obs_dim
         self.state_dim = self.reference.state_dim
         self._control_graph = None
@@ -485,6 +487,17 @@ class MjlabVectorEnv:
             )
             components["vertical_velocity"] = -2 * local_v[:, 2] ** 2
             components["roll_pitch_rate"] = -0.05 * torch.sum(local_w[:, :2] ** 2, dim=-1)
+        if self.cfg.body_tilt_weight:
+            tolerance = max(1e-7, math.sin(math.radians(self.cfg.body_tilt_tolerance_deg)))
+            excess = (gravity[:, :2].norm(dim=-1) - tolerance).clamp(min=0)
+            components["body_orientation"] = -self.cfg.body_tilt_weight * excess.square()
+        if self.cfg.pad_tilt_weight:
+            rotations = self.sim.data.xmat[:, self.tip_bodies]
+            elevation_sine = (rotations[:, :, 2, :] * self.pad_axes).sum(-1)
+            cutoff = math.sin(math.radians(self.cfg.pad_max_elevation_deg))
+            excess = (elevation_sine - cutoff).clamp(min=0)
+            load = (tip_force / self.cfg.pad_load_scale_n).clamp(max=1)
+            components["pad_orientation"] = -self.cfg.pad_tilt_weight * (load * excess.square()).sum(-1)
         scale_reward_terms(components, self.cfg.extra_regularization_scale, self.cfg.reward_term_scales)
         reward = self.cfg.control_dt * sum(components.values())
         return reward, components, (contact, tip_force, palm, other)

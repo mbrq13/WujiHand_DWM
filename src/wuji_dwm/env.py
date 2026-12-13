@@ -47,6 +47,11 @@ class EnvConfig:
     reward_term_scales: dict[str, float] = field(default_factory=dict)
     paper_termination: bool = False
     pad_axes_local: tuple[tuple[float, float, float], ...] | None = None
+    body_tilt_weight: float = 0.0
+    body_tilt_tolerance_deg: float = 5.0
+    pad_tilt_weight: float = 0.0
+    pad_max_elevation_deg: float = 15.0
+    pad_load_scale_n: float = 1.0
     history: int = 8
     domain_randomization: bool = False
     device_reset_rng: bool = False
@@ -68,10 +73,17 @@ class EnvConfig:
             "tracking", "progress", "yaw", "tilt", "footprint", "clearance", "smooth",
             "action_penalty", "joint_limit", "effort", "joint_acceleration", "palm",
             "other", "height", "lift", "direction", "vertical_velocity", "roll_pitch_rate",
+            "body_orientation", "pad_orientation",
         }
         if any(name not in valid_terms or not math.isfinite(scale)
                for name, scale in self.reward_term_scales.items()):
             raise ValueError("invalid reward_term_scales entry")
+        if (not math.isfinite(self.body_tilt_weight) or self.body_tilt_weight < 0
+                or not math.isfinite(self.pad_tilt_weight) or self.pad_tilt_weight < 0
+                or not 0 <= self.body_tilt_tolerance_deg <= 90
+                or not -90 <= self.pad_max_elevation_deg <= 90
+                or not math.isfinite(self.pad_load_scale_n) or self.pad_load_scale_n <= 0):
+            raise ValueError("invalid optional physical posture reward parameters")
         if self.pad_axes_local is not None:
             axes = np.asarray(self.pad_axes_local)
             if axes.shape != (5, 3) or not np.isfinite(axes).all() or np.any(
@@ -126,7 +138,8 @@ class WujiEnv:
                 for i in range(1, 6)
             ]
         )
-        self.tip_bodies = {self.model.site_bodyid[i] for i in self.tip_sites}
+        self.distal_bodies = self.model.site_bodyid[self.tip_sites]
+        self.tip_bodies = set(self.distal_bodies)
         self.tip_geoms = np.array(
             [
                 next(
@@ -164,6 +177,10 @@ class WujiEnv:
         ):
             raise ValueError("invalid settled stance calibration")
         self.nominal_height = float(stance["settled_root_pos_m"][2])
+        if self.cfg.pad_tilt_weight:
+            from .distal_geometry import DistalGeometry
+
+            self.pad_axes = DistalGeometry(self, self.cfg.pad_axes_local).axes
         self.reset()
 
     @property
@@ -432,6 +449,17 @@ class WujiEnv:
             )
             components["vertical_velocity"] = -2 * local_v[2] ** 2
             components["roll_pitch_rate"] = -0.05 * np.sum(local_w[:2] ** 2)
+        if self.cfg.body_tilt_weight:
+            tolerance = max(1e-7, math.sin(math.radians(self.cfg.body_tilt_tolerance_deg)))
+            excess = max(0., np.linalg.norm(gravity[:2]) - tolerance)
+            components["body_orientation"] = -self.cfg.body_tilt_weight * excess**2
+        if self.cfg.pad_tilt_weight:
+            rotations = self.data.xmat[self.distal_bodies].reshape(5, 3, 3)
+            elevation_sine = np.sum(rotations[:, 2, :] * self.pad_axes, axis=-1)
+            cutoff = math.sin(math.radians(self.cfg.pad_max_elevation_deg))
+            excess = np.maximum(0., elevation_sine - cutoff)
+            load = np.minimum(tip_force / self.cfg.pad_load_scale_n, 1.)
+            components["pad_orientation"] = -self.cfg.pad_tilt_weight * np.dot(load, excess**2)
         scale_reward_terms(components, self.cfg.extra_regularization_scale, self.cfg.reward_term_scales)
         return self.cfg.control_dt * sum(components.values()), components, contact, palm
 

@@ -894,12 +894,18 @@ class PPOTrainer:
     def __init__(
         self, actor, critic, lr=3e-4, gamma=0.99, lam=0.95, clip=0.2, entropy=0.005,
         grad_clip=1.0, target_kl=None, lr_min=1e-5, lr_max=1e-2, action_limit=1.0,
+        critic_lr=None,
     ):
         self.actor, self.critic = actor, critic
         device = next(actor.parameters()).device
         self.log_std = nn.Parameter(torch.full((20,), -0.7, device=device))
-        self.parameters = [*actor.parameters(), *critic.parameters(), self.log_std]
-        self.optimizer = torch.optim.Adam(self.parameters, lr=lr, fused=device.type == "cuda")
+        actor_parameters = [*actor.parameters(), self.log_std]
+        critic_parameters = list(critic.parameters())
+        self.parameters = [*actor.parameters(), *critic_parameters, self.log_std]
+        groups = self.parameters if critic_lr is None else [
+            {"params": actor_parameters}, {"params": critic_parameters, "lr": critic_lr},
+        ]
+        self.optimizer = torch.optim.Adam(groups, lr=lr, fused=device.type == "cuda")
         self.gamma, self.lam, self.clip, self.entropy = gamma, lam, clip, entropy
         self.grad_clip, self.action_limit = grad_clip, action_limit
         self.target_kl, self.lr_min, self.lr_max = target_kl, lr_min, lr_max
@@ -985,6 +991,7 @@ class PPOTrainer:
                 lr = max(self.lr_min, lr / 1.5)
             elif stats["ppo_kl"] < self.target_kl / 2:
                 lr = min(self.lr_max, lr * 1.5)
-            for group in self.optimizer.param_groups:
-                group["lr"] = lr
+            self.optimizer.param_groups[0]["lr"] = lr
+        if len(self.optimizer.param_groups) > 1:
+            stats["ppo_critic_lr_used"] = self.optimizer.param_groups[1]["lr"]
         return stats | {"ppo_lr": lr, "ppo_optimizer_steps": epochs * minibatches}

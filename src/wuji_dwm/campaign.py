@@ -46,6 +46,15 @@ def campaign_worker(request):
     return WORKERS[request["method"]] if "method" in request else "train"
 
 
+def campaign_call_options(request):
+    settings = request.get("settings", {})
+    if settings.get("method") == "ppo" and (
+        settings.get("ppo_locomotion_quality") or settings.get("ppo_initialize")
+    ):
+        return {"locomotion_protocol": True}
+    return {}
+
+
 def read_json(path, default=None):
     try:
         return json.loads(path.read_text())

@@ -1,0 +1,3 @@
+extends: ppo_locomotion_baseline.yaml
+env:
+  footprint_weight: -99
