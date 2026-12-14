@@ -264,3 +264,68 @@ def test_elu_actor_critic_and_export(tmp_path):
     exported, _ = load_exported(tmp_path / "actor.pt")
     obs = torch.randn(3, 392)
     torch.testing.assert_close(actor(obs), exported(obs))
+
+
+def test_crawl_loaded_boundary_and_yaw_ablation():
+    from wuji_dwm.locomotion_quality import loaded_contact
+
+    row = {"geometric": np.ones(3, bool), "normal_n": np.array([0.149, 0.15, 0.151])}
+    np.testing.assert_equal(loaded_contact(row, True), [False, True, True])
+    np.testing.assert_equal(loaded_contact(row, False), [False, False, True])
+    cfg = load_config("crawl_base")
+    assert load_config("crawl_y0") == cfg | {"env": cfg["env"] | {"yaw_weight": 0}}
+
+
+def test_poll_pending_vs_expired(monkeypatch):
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    modal = pytest.importorskip("modal")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "cloud"))
+    from modal_app import poll_audit
+
+    call = Mock()
+    monkeypatch.setattr(modal.FunctionCall, "from_id", lambda _: call)
+    call.get.side_effect = [TimeoutError(), modal.exception.TimeoutError(),
+                            modal.exception.FunctionTimeoutError(), {"passed": True}]
+    assert poll_audit("id", crawl=True) is None
+    assert poll_audit("id", crawl=True) is None
+    assert poll_audit("id", crawl=True) == {"error": "FunctionTimeoutError"}
+    assert poll_audit("id", crawl=True) == {"passed": True}
+    call.get.assert_called_with(timeout=0)
+
+
+def test_deployed_kl_includes_normalization_change():
+    actor = Actor(4, (8,), clip_limit=3.0, elu=True)
+    trainer = PPOTrainer(actor, Critic(6, (8,)), clipped_normal=True, action_limit=3.0, lr=0)
+    obs = torch.full((2, 4, 4), 3.0)
+    _, raw, mean, logp = trainer.act(obs)
+    done = torch.zeros(2, 4, dtype=torch.bool)
+    batch = dict(obs=obs, raw=raw, mean=mean, logp=logp, state=torch.ones(2, 4, 6),
+                 reward=done.float(), successor=done.float(), terminated=done, truncated=done)
+    stats = trainer.update(batch, epochs=1, minibatches=1)
+    assert stats["ppo_kl"] == pytest.approx(0, abs=1e-8)
+    assert stats["ppo_norm_kl"] > 0
+    assert stats["ppo_kl_after_norm"] == pytest.approx(stats["ppo_norm_kl"])
+
+
+def test_crawl_relative_velocity_against_site_jacobians():
+    env = WujiEnv(config(domain_randomization=False))
+    env.set_command([0.08, -0.06, 0.3])
+    # Make every tip airborne and exercise the angular transport term.
+    env.data.qpos[2] += 0.3
+    env.data.qvel[:] = np.random.default_rng(71).normal(size=env.model.nv)
+    mujoco.mj_forward(env.model, env.data)
+    rotation = np.empty(9)
+    mujoco.mju_quat2Mat(rotation, env._control_quat())
+    jac = np.empty((3, env.model.nv))
+    velocity = []
+    for site in env.tip_sites:
+        mujoco.mj_jacSite(env.model, env.data, jac, None, site)
+        velocity.append(rotation.reshape(3, 3).T @ (jac[:, 6:] @ env.data.qvel[6:]))
+    _, terms, *_ = env._reward(np.zeros(20), env._tip_v())
+    velocity = np.stack(velocity)
+    np.testing.assert_allclose(np.linalg.norm(env.lift_ema, axis=1), abs(velocity[:, 2]) / 16)
+    reverse = np.maximum(0, -(velocity[:, :2] @ [0.8, -0.6]))
+    assert terms["direction"] == pytest.approx(-0.5 * reverse.sum())
+    assert terms["lift"] == 0

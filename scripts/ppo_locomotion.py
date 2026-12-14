@@ -19,6 +19,7 @@ from wuji_dwm.locomotion_quality import (
     aggregate,
     evaluate_checkpoint_config,
     fixed_config,
+    loaded_contact,
     rollout_cpu,
     rollout_warp,
     sample_cpu,
@@ -319,7 +320,7 @@ def parity(args):
             return (
                 rows["geometric"]
                 if mode == "geometric"
-                else rows["geometric"] & (rows["normal_n"] > LOAD_N)
+                else loaded_contact(rows, cpu.cfg.crawl_phase)
             )
 
         metric[mode] = dict(

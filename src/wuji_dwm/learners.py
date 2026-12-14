@@ -996,7 +996,7 @@ class PPOTrainer:
                 )
 
         with torch.no_grad():
-            # The bijective squashing transform cancels in KL(old || new).
+            # Latent KL(old || new). Clipping can reduce the executed action KL.
             log_std = self.log_std.clamp(-5, 2)
             new_mean = self.actor.policy_mean(obs)
             kl = (log_std - old_log_std + 0.5 * (
@@ -1014,6 +1014,15 @@ class PPOTrainer:
                 self.critic.norm.update(states)
         stats = dict(zip(("ppo_loss", "ppo_policy_loss", "ppo_value_loss", "ppo_entropy",
                           "ppo_clip_fraction", "ppo_kl", "ppo_explained_variance"), values))
+        if self.clipped_normal:
+            # Preserve the historical LR controller while measuring the deployed policy.
+            with torch.no_grad():
+                deployed = self.actor.policy_mean(obs) if update_norm else new_mean
+                inv_std = (-log_std).exp()
+                shift = 0.5 * ((deployed - new_mean) * inv_std).square().sum(-1).mean()
+                delta = ((old_mean - deployed).square() - (old_mean - new_mean).square())
+                effective = kl + 0.5 * (delta * inv_std.square()).sum(-1).mean()
+                stats.update(ppo_kl_after_norm=effective.item(), ppo_norm_kl=shift.item())
         lr = self.optimizer.param_groups[0]["lr"]
         stats["ppo_lr_used"] = lr
         if self.target_kl is not None:

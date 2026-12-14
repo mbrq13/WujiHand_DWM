@@ -1,0 +1,4 @@
+# Keep identical commands (including yaw) and lift schedule. Isolate the yaw reward.
+extends: crawl_base.yaml
+env:
+  yaw_weight: 0.0

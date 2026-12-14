@@ -67,6 +67,10 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=34043)
     parser.add_argument("--episodes", type=int, default=256)
+    parser.add_argument(
+        "--common-weights", action="store_true",
+        help="Score all crawl actors with the final Table III footprint/lift/direction/yaw weights",
+    )
     args = parser.parse_args()
     torch.set_num_threads(1)
     actor, cfg = checkpoint_actor(args.checkpoint)
@@ -74,6 +78,10 @@ def main():
         parser.error("expected a crawl checkpoint and positive episode count")
     args.output.mkdir(parents=True, exist_ok=True)
     result = {"checkpoint": str(args.checkpoint), "surfaces": SURFACES, "seed": args.seed}
+    if args.common_weights:
+        weights = dict(footprint_weight=-30.0, lift_weight=0.625, direction_weight=-0.5, yaw_weight=0.5)
+        cfg = cfg | {"env": cfg["env"] | weights}
+        result["common_weights"] = weights
     for mode in ("fixed", "randomized"):
         randomized = mode == "randomized"
         config = EnvConfig(

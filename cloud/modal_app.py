@@ -560,6 +560,17 @@ def train_dwm(campaign: str, epoch: str, ordinal: int = 0):
     return _train_run(None, 0, None, campaign, epoch, ordinal, expected_method="dwm")
 
 
+def poll_audit(call_id, *, crawl=False):
+    """Modal 1.7 raises built-in TimeoutError while get(0) is pending."""
+    try:
+        return modal.FunctionCall.from_id(call_id).get(timeout=0)
+    except Exception as exc:
+        # Keep FunctionTimeoutError and OutputExpiredError terminal.
+        if type(exc) is modal.exception.TimeoutError or (crawl and type(exc) is TimeoutError):
+            return None
+        return {"error": type(exc).__name__}
+
+
 def _train_run(config, seed, resume, campaign, epoch, ordinal, expected_method=None,
                locomotion_protocol=False):
     import json
@@ -694,18 +705,6 @@ def _train_run(config, seed, resume, campaign, epoch, ordinal, expected_method=N
         def audit_checkpoint(run, checkpoint):
             return check.spawn(evaluation_run=run, checkpoint=checkpoint, audit=True).object_id
 
-        def poll_audit(call_id):
-            from modal.exception import TimeoutError
-
-            try:
-                return modal.FunctionCall.from_id(call_id).get(timeout=0)
-            except TimeoutError as exc:
-                if type(exc) is TimeoutError:
-                    return None
-                return {"error": type(exc).__name__}
-            except Exception as exc:
-                return {"error": type(exc).__name__}
-
         return run_segment(
             "/results",
             campaign,
@@ -716,7 +715,8 @@ def _train_run(config, seed, resume, campaign, epoch, ordinal, expected_method=N
             run_training,
             enqueue,
             audit_checkpoint if cfg.get("cpu_audits", True) else None,
-            poll_audit if cfg.get("cpu_audits", True) else None,
+            (lambda call_id: poll_audit(call_id, crawl=bool(cfg["env"].get("crawl_phase"))))
+            if cfg.get("cpu_audits", True) else None,
         )
     run = run_training(
         config,

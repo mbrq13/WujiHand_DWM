@@ -198,7 +198,12 @@ def summarize_contact(mask, initial, tilt, dt):
     )
 
 
-def summarize_episode(trace, initial, dt, seed, *, fell, completed, episode_steps=None):
+def loaded_contact(sample, crawl):
+    normal = sample["normal_n"]
+    return sample["geometric"] & ((normal >= LOAD_N) if crawl else (normal > LOAD_N))
+
+
+def summarize_episode(trace, initial, dt, seed, *, fell, completed, episode_steps=None, crawl=False):
     columns = {
         key: np.asarray([row[key] for row in trace])
         for key in trace[0]
@@ -206,8 +211,8 @@ def summarize_episode(trace, initial, dt, seed, *, fell, completed, episode_step
     }
     normal = columns["normal_n"]
     geometric = columns["geometric"]
-    loaded = geometric & (normal > LOAD_N)
-    loaded_initial = initial["geometric"] & (initial["normal_n"] > LOAD_N)
+    loaded = loaded_contact(columns, crawl)
+    loaded_initial = loaded_contact(initial, crawl)
     angles = columns["roll_pitch_deg"]
     length = len(trace)
     interval = max(1, round(2 / dt))
@@ -377,6 +382,7 @@ def rollout_cpu(
         fell=fell,
         completed=timeout and not fell,
         episode_steps=episode_steps,
+        crawl=bool(env.cfg.crawl_phase),
     )
     report.update(friction_scale=env.friction_scale, gain_scale=env.gain_scale)
     return report, trace
@@ -430,6 +436,7 @@ def rollout_warp(actor, cfg, seed, *, device="cpu", randomized=False):
         fell=bool(fell[0]),
         completed=bool(timeout[0] and not fell[0]),
         episode_steps=episode_steps,
+        crawl=bool(env_cfg.crawl_phase),
     )
     report.update(friction_scale=float(env.friction_scale[0]), gain_scale=float(env.gain_scale[0]))
     return report, trace
