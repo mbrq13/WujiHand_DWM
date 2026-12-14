@@ -147,12 +147,26 @@ def actor_frame(state, layout: StateLayout, nominal_q=None):
     )
 
 
+def policy_mlp(inp, hidden, out, elu):
+    if not elu:
+        return mlp(inp, tuple(hidden), out)
+    layers = []
+    for width in hidden:
+        layers.extend((nn.Linear(inp, width), nn.ELU()))
+        inp = width
+    return nn.Sequential(*layers, nn.Linear(inp, out))
+
+
 class Actor(nn.Module):
-    def __init__(self, obs_dim=392, hidden=(512, 256, 128), *, squash_limit=None):
+    def __init__(
+        self, obs_dim=392, hidden=(512, 256, 128), *, squash_limit=None, clip_limit=1.0, elu=False
+    ):
         super().__init__()
         self.norm = RunningNorm(obs_dim)
         self.squash_limit = squash_limit
-        self.net = mlp(obs_dim, tuple(hidden), 20)
+        self.clip_limit = clip_limit
+        self.elu = elu
+        self.net = policy_mlp(obs_dim, hidden, 20, elu)
         nn.init.normal_(self.net[-1].weight, std=1e-3)
         nn.init.zeros_(self.net[-1].bias)
 
@@ -163,14 +177,14 @@ class Actor(nn.Module):
         mean = self.policy_mean(obs)
         if self.squash_limit is not None:
             return self.squash_limit * mean.tanh()
-        return mean.clamp(-1, 1)
+        return mean.clamp(-self.clip_limit, self.clip_limit)
 
 
 class Critic(nn.Module):
-    def __init__(self, state_dim, hidden=(256, 128, 64)):
+    def __init__(self, state_dim, hidden=(256, 128, 64), *, elu=False):
         super().__init__()
         self.norm = RunningNorm(state_dim)
-        self.net = mlp(state_dim, tuple(hidden), 1)
+        self.net = policy_mlp(state_dim, hidden, 1, elu)
 
     def forward(self, state):
         return self.net(self.norm(state)).squeeze(-1)

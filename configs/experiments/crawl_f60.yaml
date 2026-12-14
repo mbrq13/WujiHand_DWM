@@ -1,0 +1,3 @@
+extends: crawl_base.yaml
+env:
+  footprint_weight: -60

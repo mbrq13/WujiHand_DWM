@@ -52,8 +52,16 @@ def resume_config_compatible(previous, current, phase=False):
 
 
 def artifact_hashes(cfg):
+    stance = STANCE
+    extra = {}
+    if cfg.get("env", {}).get("crawl_phase"):
+        from .crawl import CALIBRATION, URDF
+
+        stance = CALIBRATION
+        extra["urdf_sha256"] = hashlib.sha256(URDF.read_bytes()).hexdigest()
     return {
-        "stance_sha256": hashlib.sha256(STANCE.read_bytes()).hexdigest(),
+        **extra,
+        "stance_sha256": hashlib.sha256(stance.read_bytes()).hexdigest(),
         "mjcf_sha256": hashlib.sha256(MODEL.read_bytes()).hexdigest(),
         "config_sha256": hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest(),
         "dynamics_version": DYNAMICS_VERSION,
@@ -220,12 +228,14 @@ def evaluate(actor, cfg, seeds=(1000, 1001), max_steps=None, varied=False, detai
                 )
                 obs, _, r, done, trunc, info = env.step(action, audit_substeps=True)
                 action_abs_sum += np.abs(action)
-                action_saturated += np.abs(action) >= 0.95
+                action_saturated += np.abs(action) >= 0.95 * env.cfg.action_limit
                 joints = env.data.qpos[env.qidx]
                 margin = np.minimum(joints - env.limits[:, 0], env.limits[:, 1] - joints)
                 joint_margin_sum += margin
                 joint_near_limit += margin < 0.01
-                tip_delta = env._tip_v() - env.nominal_tips
+                tip_delta = env._tip_v() - (
+                    env.footprint_ref if env.cfg.crawl_phase else env.nominal_tips
+                )
                 tip_delta_sum += tip_delta
                 tip_delta_squared += tip_delta**2
                 reward_sum += r
@@ -402,7 +412,9 @@ def evaluate_warp(actor, cfg, seeds=(1000, 1001), max_steps=None, varied=False, 
             previous_loaded = loaded
             support_run = (support_run + 1) * (loaded & alive[:, None])
             longest_support = torch.maximum(longest_support, support_run)
-            tip_delta = env._tip_v() - env.nominal_tips
+            tip_delta = env._tip_v() - (
+                env.footprint_ref if env.cfg.crawl_phase else env.nominal_tips
+            )
             tip_delta_sum += mask[:, None, None] * tip_delta
             tip_delta_squared += mask[:, None, None] * tip_delta.square()
             joints = state[:, layout.qpos][:, 7:]
@@ -522,12 +534,15 @@ def train(
     method = cfg["method"]
     is_ppo = method == "ppo"
     physical_critic = method == "dwm" and bool(cfg.get("dwm_physical_critic", False))
+    crawl = cfg["env"].get("crawl_phase")
+    if crawl and (not is_ppo or cfg.get("ppo_initialize")):
+        raise ValueError("crawl is a separate PPO protocol")
     if cfg.get("ppo_initialize") and not is_ppo:
         raise ValueError("actor-only PPO initialization requires method: ppo")
     if is_ppo:
         cfg.setdefault("ppo_action_distribution", "tanh_normal")
-        if cfg["ppo_action_distribution"] != "tanh_normal":
-            raise ValueError("PPO training requires the tanh-normal action distribution")
+        if cfg["ppo_action_distribution"] != ("clipped_normal" if crawl else "tanh_normal"):
+            raise ValueError("PPO distribution must match the environment interface")
         if cfg.get("pretrained_actor") or cfg.get("resume_phase"):
             raise ValueError("use explicit ppo_initialize for actor-only PPO transfer")
         if cfg.get("warmup_steps", 0):
@@ -585,11 +600,14 @@ def train(
         center_on_policy=bool(cfg.get("motor_center_on_policy", False)),
         support_excitation=bool(cfg.get("motor_support_excitation", False)),
     ) if not is_ppo and cfg.get("motor_exploration", False) else None
-    if state_np.shape[-1] != L.dim:
+    if state_np.shape[-1] != L.dim + (20 + env.obs_dim if crawl else 0):
         raise ValueError(f"state layout {state_np.shape[-1]} != {L.dim}")
     actor = Actor(
-        env.obs_dim, tuple(cfg.get("actor_hidden", [512, 256, 128])),
-        squash_limit=env_cfg.action_limit if is_ppo else None,
+        env.obs_dim,
+        tuple(cfg.get("actor_hidden", [512, 256, 128])),
+        squash_limit=env_cfg.action_limit if is_ppo and not crawl else None,
+        clip_limit=env_cfg.action_limit if crawl else 1.0,
+        elu=bool(crawl),
     ).to(learner_device)
     if not resume and not phase and cfg.get("pretrained_actor"):
         path = Path(cfg["pretrained_actor"])
@@ -602,9 +620,27 @@ def train(
             if getattr(source_env, field) != getattr(env_cfg, field):
                 raise ValueError(f"pretrained actor controller differs: {field}")
         actor.load_state_dict(payload["actor"])
-    critic = Critic(env.state_dim, tuple(cfg.get("critic_hidden", [256, 128, 64]))).to(
-        learner_device
-    )
+
+    def critic_input(state):
+        if not crawl:
+            return state
+        # Actor history, root pose and twist, applied joint torques, five normal forces.
+        return torch.cat(
+            (
+                state[..., L.dim + 20 :],
+                state[..., :7],
+                state[..., L.qvel.start : L.qvel.start + 6],
+                state[..., L.dim : L.dim + 20],
+                state[..., L.tip_force],
+            ),
+            -1,
+        )
+
+    critic = Critic(
+        env.obs_dim + 38 if crawl else env.state_dim,
+        tuple(cfg.get("critic_hidden", [256, 128, 64])),
+        elu=bool(crawl),
+    ).to(learner_device)
     dynamics = wm = bptt = dmo = warp_verifier = None
     compilation_events = None
     compile_setup_seconds = 0.
@@ -720,15 +756,31 @@ def train(
                 bool(cfg.get("policy_probe_graph", False)), cfg.get("policy_probe_steps"),
                 tuple(cfg.get("policy_probe_anchors", ())), bool(cfg.get("policy_probe_combined", False)),
             )
-    ppo = PPOTrainer(
-        actor, critic, lr=cfg.get("ppo_lr", 3e-4), gamma=cfg.get("gamma", 0.99),
-        lam=cfg.get("lam", 0.95), clip=cfg.get("ppo_clip", 0.2),
-        entropy=cfg.get("ppo_entropy", 0.005), grad_clip=cfg.get("grad_clip", 1.0),
-        target_kl=cfg.get("ppo_target_kl"), lr_min=cfg.get("ppo_lr_min", 1e-5),
-        lr_max=cfg.get("ppo_lr_max", 1e-2), action_limit=env_cfg.action_limit,
-        critic_lr=cfg.get("ppo_critic_lr"),
-    ) if is_ppo else None
+    ppo = (
+        PPOTrainer(
+            actor,
+            critic,
+            lr=cfg.get("ppo_lr", 3e-4),
+            gamma=cfg.get("gamma", 0.99),
+            lam=cfg.get("lam", 0.95),
+            clip=cfg.get("ppo_clip", 0.2),
+            entropy=cfg.get("ppo_entropy", 0.005),
+            grad_clip=cfg.get("grad_clip", 1.0),
+            target_kl=cfg.get("ppo_target_kl"),
+            lr_min=cfg.get("ppo_lr_min", 1e-5),
+            lr_max=cfg.get("ppo_lr_max", 1e-2),
+            action_limit=env_cfg.action_limit,
+            critic_lr=cfg.get("ppo_critic_lr"),
+            clipped_normal=bool(crawl),
+        )
+        if is_ppo
+        else None
+    )
     refinement = None
+    if crawl == "adapt" and not resume:
+        from .crawl import continue_base
+
+        continue_base(cfg, seed, actor, critic, ppo, fingerprints)
     ppo_curriculum_offset = 0
     if is_ppo and cfg.get("ppo_initialize"):
         ppo_curriculum_offset = int(cfg["ppo_initialize"]["control_steps"])
@@ -741,11 +793,15 @@ def train(
             refinement = load_initial_actor(actor, cfg, fingerprints)
             with torch.no_grad():
                 ppo.log_std.fill_(cfg["ppo_initialize"]["log_std"])
-    ppo_rollout = PPORollout(
-        torch.as_tensor(obs_np, device=learner_device),
-        torch.as_tensor(state_np, device=learner_device),
-        int(cfg.get("rollout_steps", 24)),
-    ) if is_ppo else None
+    ppo_rollout = (
+        PPORollout(
+            torch.as_tensor(obs_np, device=learner_device),
+            critic_input(torch.as_tensor(state_np, device=learner_device)),
+            int(cfg.get("rollout_steps", 24)),
+        )
+        if is_ppo
+        else None
+    )
     replay = make_buffer(
         n, int(cfg.get("replay_capacity", 2048)), env.obs_dim, env.state_dim,
         device=str(learner_device) if tensor_mode else "cpu",
@@ -1341,9 +1397,15 @@ def train(
             if is_ppo:
                 with torch.no_grad():
                     ppo_rollout.append(
-                        obs=obs_t, state=state_t, raw=raw, mean=mean, logp=logp_t,
+                        obs=obs_t,
+                        state=critic_input(state_t),
+                        raw=raw,
+                        mean=mean,
+                        logp=logp_t,
                         reward=torch.as_tensor(reward_np, device=learner_device),
-                        successor=critic(torch.as_tensor(next_state, device=learner_device)),
+                        successor=critic(
+                            critic_input(torch.as_tensor(next_state, device=learner_device))
+                        ),
                         terminated=torch.as_tensor(terminated, device=learner_device),
                         truncated=torch.as_tensor(truncated, device=learner_device),
                     )
@@ -1381,7 +1443,9 @@ def train(
                 gpu_vectors["tip_force"] += forces.sum(0)
                 gpu_vectors["load"] += (forces >= 0.15).sum(0)
                 gpu_vectors["action_absolute"] += action_t.abs().sum(0)
-                gpu_vectors["action_saturation"] += (action_t.abs() >= 0.95).sum(0)
+                gpu_vectors["action_saturation"] += (
+                    action_t.abs() >= 0.95 * env_cfg.action_limit
+                ).sum(0)
                 for name, value in infos.items():
                     component_totals[name] = component_totals.get(name, torch.zeros((), device=learner_device)) + value.sum()
             else:
@@ -1402,7 +1466,7 @@ def train(
                 action_np = action_t[j].detach().cpu().numpy()
                 action_magnitude_total += float(np.linalg.norm(action_np))
                 action_absolute_total += np.abs(action_np)
-                action_saturation_total += np.abs(action_np) >= 0.95
+                action_saturation_total += np.abs(action_np) >= 0.95 * env_cfg.action_limit
                 if backend == "cpu":
                     q_index = env.envs[j].data.qpos[env.envs[j].qidx][4:8]
                     index_margin_total += np.minimum(

@@ -892,12 +892,25 @@ def squashed_log_prob(raw, mean, log_std, action_limit):
 
 class PPOTrainer:
     def __init__(
-        self, actor, critic, lr=3e-4, gamma=0.99, lam=0.95, clip=0.2, entropy=0.005,
-        grad_clip=1.0, target_kl=None, lr_min=1e-5, lr_max=1e-2, action_limit=1.0,
+        self,
+        actor,
+        critic,
+        lr=3e-4,
+        gamma=0.99,
+        lam=0.95,
+        clip=0.2,
+        entropy=0.005,
+        grad_clip=1.0,
+        target_kl=None,
+        lr_min=1e-5,
+        lr_max=1e-2,
+        action_limit=1.0,
         critic_lr=None,
+        clipped_normal=False,
     ):
         self.actor, self.critic = actor, critic
         device = next(actor.parameters()).device
+        self.clipped_normal = clipped_normal
         self.log_std = nn.Parameter(torch.full((20,), -0.7, device=device))
         actor_parameters = [*actor.parameters(), self.log_std]
         critic_parameters = list(critic.parameters())
@@ -913,13 +926,27 @@ class PPOTrainer:
             norm.count.fill_(1)
             norm.m2.fill_(1)
 
+    def _log_prob(self, raw, mean, log_std):
+        if self.clipped_normal:
+            # Likelihood of the sampled latent action, before deterministic clipping.
+            return (
+                -0.5 * ((raw - mean) * (-log_std).exp()).square()
+                - log_std
+                - 0.5 * math.log(2 * math.pi)
+            ).sum(-1)
+        return squashed_log_prob(raw, mean, log_std, self.action_limit)
+
     @torch.no_grad()
     def act(self, obs):
         mean = self.actor.policy_mean(obs)
         log_std = self.log_std.clamp(-5, 2)
         raw = mean + log_std.exp() * torch.randn_like(mean)
-        action = self.action_limit * raw.tanh()
-        logp = squashed_log_prob(raw, mean, log_std, self.action_limit)
+        action = (
+            raw.clamp(-self.action_limit, self.action_limit)
+            if self.clipped_normal
+            else self.action_limit * raw.tanh()
+        )
+        logp = self._log_prob(raw, mean, log_std)
         return action, raw, mean, logp
 
     def update(self, batch, *, epochs=5, minibatches=4, update_norm=True):
@@ -945,15 +972,18 @@ class PPOTrainer:
             for ids in torch.tensor_split(torch.randperm(size, device=obs.device), minibatches):
                 mean = self.actor.policy_mean(obs[ids])
                 log_std = self.log_std.clamp(-5, 2)
-                logp = squashed_log_prob(raw[ids], mean, log_std, self.action_limit)
+                logp = self._log_prob(raw[ids], mean, log_std)
                 ratio = (logp - old_logp[ids]).exp()
                 adv = advantage[ids]
                 policy_loss = -torch.minimum(
                     ratio * adv, ratio.clamp(1 - self.clip, 1 + self.clip) * adv
                 ).mean()
                 value_loss = (self.critic(states[ids]) - returns[ids]).square().mean()
-                sample = mean + log_std.exp() * torch.randn_like(mean)
-                entropy = -squashed_log_prob(sample, mean, log_std, self.action_limit).mean()
+                if self.clipped_normal:
+                    entropy = (log_std + 0.5 * math.log(2 * math.pi * math.e)).sum()
+                else:
+                    sample = mean + log_std.exp() * torch.randn_like(mean)
+                    entropy = -squashed_log_prob(sample, mean, log_std, self.action_limit).mean()
                 loss = policy_loss + 0.5 * value_loss - self.entropy * entropy
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()

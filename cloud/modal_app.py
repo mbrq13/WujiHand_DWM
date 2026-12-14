@@ -197,6 +197,27 @@ def preflight(config: str = "forward_dmo_h100_30min", mode: str = "checks"):
     if not torch.cuda.is_available() or "H100" not in torch.cuda.get_device_name(0):
         device = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, check=False)
         raise RuntimeError(f"H100 CUDA unavailable, nvidia-smi returned {device.stdout.strip()}")
+    if mode == "crawl_smoke":
+        import json
+        import tempfile
+        from wuji_dwm.runner import train
+
+        if config != "crawl_base":
+            raise ValueError("smoke requires crawl_base")
+        with tempfile.TemporaryDirectory() as directory:
+            run = train(cfg, result_root=directory, profile_iterations=1)
+            stats = json.loads((run / "metrics.jsonl").read_text().splitlines()[-1])
+            probe = MjlabVectorEnv(
+                8, EnvConfig(**load_config("crawl_adapt")["env"]), device="cuda:0"
+            )
+            probe.reset_done(torch.arange(8, device="cuda:0") % 2 == 0, tensor=True)
+            obs, state, reward, *_ = probe.step(torch.zeros(8, 20, device="cuda:0"), tensor=True)
+            assert torch.isfinite(torch.cat((obs, state, reward[:, None]), dim=1)).all()
+            result = {
+                k: stats[k] for k in ("physical_steps", "ppo_loss", "ppo_kl", "ppo_optimizer_steps")
+            }
+            print(result, flush=True)
+            return result
     if mode == "h100_scaling" or mode.startswith("h100_scaling:"):
         from datetime import datetime, timezone
 

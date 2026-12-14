@@ -1,0 +1,4 @@
+extends: crawl_base.yaml
+env:
+  lift_weight: 12.5
+lift_weight_final: 1.25

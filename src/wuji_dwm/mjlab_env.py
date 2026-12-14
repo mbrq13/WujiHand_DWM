@@ -8,6 +8,8 @@ storage on CPU.
 from __future__ import annotations
 
 import math
+import copy
+from dataclasses import replace
 
 import mujoco
 import numpy as np
@@ -72,7 +74,9 @@ class MjlabVectorEnv:
         self.cfg = cfg
         self.device = torch.device(device)
         self.decimation = round(ratio)
-        self.reference = WujiEnv(cfg, seed=seed)
+        self.reference = WujiEnv(
+            replace(cfg, domain_randomization=False) if cfg.crawl_phase else cfg, seed=seed
+        )
         self.rng = np.random.default_rng(seed)
         self.reset_rng = (
             torch.Generator(device=self.device).manual_seed(seed) if cfg.device_reset_rng else None
@@ -80,7 +84,19 @@ class MjlabVectorEnv:
         self.fixed_command = torch.tensor(cfg.command, dtype=torch.float32, device=self.device)
         self.command_low = self.fixed_command.new_tensor([0., -0.16, -0.45])
         self.command_width = self.fixed_command.new_tensor([0.16, 0.32, 0.90])
-        self.model = mujoco.MjModel.from_xml_path(str(MODEL))
+        self.model = (
+            copy.deepcopy(self.reference.model)
+            if cfg.crawl_phase
+            else mujoco.MjModel.from_xml_path(str(MODEL))
+        )
+        if cfg.crawl_phase:
+            from .crawl import domain_bounds
+
+            self.order = torch.as_tensor(self.reference.order, device=device)
+            self.rotation = self.fixed_command.new_tensor(self.reference.rotation)
+            self.bounds = tuple(self.fixed_command.new_tensor(x) for x in domain_bounds(cfg))
+            self.params = self.fixed_command.new_tensor(self.reference.params).repeat(n, 1)
+            self.footprint_ref = None
         self.sim = Simulation(
             n,
             SimulationCfg(
@@ -102,7 +118,20 @@ class MjlabVectorEnv:
         if self.device.type == "cuda" and not self.sim.wp_device.is_cuda:
             raise RuntimeError("MuJoCo Warp did not initialize on CUDA")
         if cfg.domain_randomization:
-            self.sim.expand_model_fields(("geom_friction", "actuator_gainprm", "actuator_biasprm"))
+            fields = ("geom_friction", "actuator_gainprm", "actuator_biasprm")
+            if cfg.crawl_phase:
+                from .crawl import DOMAIN_FIELDS
+
+                fields += DOMAIN_FIELDS + (
+                    "body_subtreemass",
+                    "dof_invweight0",
+                    "body_invweight0",
+                    "actuator_acc0",
+                )
+            self.sim.expand_model_fields(fields)
+            if cfg.crawl_phase:
+                self.domain = {k: getattr(self.sim.model, k) for k in DOMAIN_FIELDS}
+                self.base_domain = {k: self.sim.get_default_field(k) for k in DOMAIN_FIELDS}
             self.default_geom_friction = self.sim.get_default_field("geom_friction")
             self.default_gainprm = self.sim.get_default_field("actuator_gainprm")
             self.default_biasprm = self.sim.get_default_field("actuator_biasprm")
@@ -168,7 +197,7 @@ class MjlabVectorEnv:
         if not ids.numel():
             return
         if not self.cfg.domain_randomization:
-            self.friction_scale[ids] = 1
+            self.friction_scale[ids] = 0.88 if self.cfg.crawl_phase else 1
             self.gain_scale[ids] = 1
             return
         count = ids.numel()
@@ -181,6 +210,17 @@ class MjlabVectorEnv:
                 scale[ids] = lo + (hi - lo) * torch.rand(
                     count, device=self.device, generator=self.reset_rng
                 )
+        if self.cfg.crawl_phase:
+            low, high = self.bounds
+            noise = (
+                torch.rand(count, len(low), device=self.device, generator=self.reset_rng)
+                if self.reset_rng is not None
+                else low.new_tensor(self.rng.random((count, len(low))))
+            )
+            self.params[ids] = low + noise * (high - low)
+        self._apply_physics(ids)
+
+    def _apply_physics(self, ids):
         self._sync()
         self.sim.model.geom_friction[ids[:, None], self.tip_geoms[None, :], :] = (
             self.default_geom_friction[self.tip_geoms][None] * self.friction_scale[ids, None, None]
@@ -191,6 +231,43 @@ class MjlabVectorEnv:
         self.sim.model.actuator_biasprm[ids, :, 1] = (
             self.default_biasprm[:, 1][None] * self.gain_scale[ids, None]
         )
+
+        if self.cfg.crawl_phase:
+            from .crawl import apply_domain
+
+            self.sim.model.geom_friction[ids[:, None], self.tip_geoms[None, :], 1:] = (
+                self.default_geom_friction[self.tip_geoms, 1:]
+            )
+            self.sim.model.geom_friction[ids[:, None], self.tip_geoms[None, :], 0] = (
+                self.friction_scale[ids, None]
+            )
+            apply_domain(
+                self.domain,
+                self.base_domain,
+                self.params,
+                self.rotation,
+                self.cfg.crawl_phase == "adapt",
+            )
+            if (
+                self.cfg.crawl_phase == "adapt"
+                or self.cfg.palm_com_radius_m
+                or tuple(self.cfg.palm_mass_range) != (1.0, 1.0)
+            ):
+                from mujoco_warp import SetConstGroup
+
+                with wp.ScopedStream(self._torch_stream()):
+                    self.sim.recompute_constants(SetConstGroup.ALL)
+
+    def set_command(self, command, ids=slice(None)):
+        self.command[ids] = torch.as_tensor(command, device=self.device, dtype=self.command.dtype)
+        self.history[ids, -1, -3:] = self.command[ids]
+        self.phase[ids] = 0
+        self.lift_ema[ids] = 0
+        self.had_contact[ids] = 0
+
+    def _observation(self):
+        frames = self.history.flatten(1)
+        return frames[:, self.order] if self.cfg.crawl_phase else frames
 
     def _tip_local(self) -> torch.Tensor:
         palm_pos = self.sim.data.xpos[:, self.palm_body]
@@ -238,6 +315,8 @@ class MjlabVectorEnv:
             quat, self._down
         )
         angular = self.sim.data.qvel[:, 3:6]
+        if self.cfg.crawl_phase:
+            angular = angular + self.params[:, 8:]
         return torch.cat(
             (
                 qpos[:, self.qidx] - self.reference_q,
@@ -270,14 +349,19 @@ class MjlabVectorEnv:
                 palm[:, None],
                 other[:, None],
                 parameters,
+                *(
+                    (self.sim.data.qfrc_actuator[:, 6:], self._observation())
+                    if self.cfg.crawl_phase
+                    else ()
+                ),
             ),
             dim=-1,
         )
 
     def _outputs(self, tensor=False):
         if tensor:
-            return self.history.flatten(1).clone(), self._state()
-        obs = self.history.flatten(1).detach().cpu().numpy().copy()
+            return self._observation().clone(), self._state()
+        obs = self._observation().detach().cpu().numpy().copy()
         state = self._state().detach().cpu().numpy().copy()
         if obs.shape != (self.n, self.obs_dim) or state.shape != (self.n, self.state_dim):
             raise RuntimeError("MJLab observation or state layout mismatch")
@@ -291,7 +375,8 @@ class MjlabVectorEnv:
         self.delay = self.nominal_q.expand(self.n, self.cfg.delay_steps + 1, -1).clone()
         self.previous_action = torch.zeros_like(self.target)
         self.sim.data.ctrl[:] = self.target
-        self.command = self._sample_commands(self.n)
+        if not self.cfg.crawl_phase:
+            self.command = self._sample_commands(self.n)
         self.phase = torch.zeros(self.n, dtype=torch.float32, device=self.device)
         self.lift_ema = torch.zeros((self.n, 5, 2), dtype=torch.float32, device=self.device)
         self.had_contact = torch.zeros((self.n, 5), dtype=torch.float32, device=self.device)
@@ -299,6 +384,8 @@ class MjlabVectorEnv:
         self.friction_scale = torch.ones(self.n, dtype=torch.float32, device=self.device)
         self.gain_scale = torch.ones(self.n, dtype=torch.float32, device=self.device)
         self._sample_physical_parameters(torch.arange(self.n, device=self.device))
+        if self.cfg.crawl_phase:
+            self.command = self._sample_commands(self.n)
         self.sim.forward()
         self._sync()
         self.history = self._frame()[:, None].repeat(1, self.cfg.history, 1)
@@ -308,6 +395,8 @@ class MjlabVectorEnv:
         """Restore a replay batch without staging physical/controller state on CPU."""
         from .models import StateLayout
 
+        if self.cfg.crawl_phase:
+            raise ValueError("crawl requires a full snapshot including domain and footprint")
         if state.shape[0] != self.n or obs.shape != (self.n, self.obs_dim):
             raise ValueError("replay batch shape does not match vector environment")
         L = StateLayout(delay_steps=self.cfg.delay_steps)
@@ -337,11 +426,7 @@ class MjlabVectorEnv:
         self.sim.data.ctrl[:] = self.filtered
         if self.cfg.domain_randomization:
             ids = torch.arange(self.n, device=self.device)
-            self.sim.model.geom_friction[ids[:, None], self.tip_geoms[None, :], :] = (
-                self.default_geom_friction[self.tip_geoms][None] * self.friction_scale[:, None, None]
-            )
-            self.sim.model.actuator_gainprm[ids, :, 0] = self.default_gainprm[:, 0][None] * self.gain_scale[:, None]
-            self.sim.model.actuator_biasprm[ids, :, 1] = self.default_biasprm[:, 1][None] * self.gain_scale[:, None]
+            self._apply_physics(ids)
         self.sim.forward()
         self._sync()
         return self._outputs(tensor=True)
@@ -353,6 +438,10 @@ class MjlabVectorEnv:
             name: getattr(self, name).detach().cpu().numpy().copy()
             for name in ("target", "filtered", "delay", "previous_action", "command", "phase", "lift_ema", "had_contact", "steps", "friction_scale", "gain_scale", "history")
         }
+        if self.cfg.crawl_phase:
+            memory["params"] = self.params.cpu().numpy().copy()
+            if self.footprint_ref is not None:
+                memory["footprint_ref"] = self.footprint_ref.cpu().numpy().copy()
         result = {"physical": physical, "memory": memory, "rng": self.rng.bit_generator.state}
         if self.reset_rng is not None:
             result["device_reset_rng"] = self.reset_rng.get_state()
@@ -362,6 +451,8 @@ class MjlabVectorEnv:
         self.sim.reset()
         for name, values in snapshot["physical"].items():
             getattr(self.sim.data, name)[:] = torch.as_tensor(values, device=self.device)
+        if self.cfg.crawl_phase:
+            self.footprint_ref = None
         for name, values in snapshot["memory"].items():
             setattr(self, name, torch.as_tensor(values, device=self.device))
         self.rng.bit_generator.state = snapshot["rng"]
@@ -369,11 +460,7 @@ class MjlabVectorEnv:
             self.reset_rng.set_state(snapshot["device_reset_rng"].clone())
         if self.cfg.domain_randomization:
             ids = torch.arange(self.n, device=self.device)
-            self.sim.model.geom_friction[ids[:, None], self.tip_geoms[None, :], :] = (
-                self.default_geom_friction[self.tip_geoms][None] * self.friction_scale[:, None, None]
-            )
-            self.sim.model.actuator_gainprm[ids, :, 0] = self.default_gainprm[:, 0][None] * self.gain_scale[:, None]
-            self.sim.model.actuator_biasprm[ids, :, 1] = self.default_biasprm[:, 1][None] * self.gain_scale[:, None]
+            self._apply_physics(ids)
         self.sim.forward()
         self._sync()
         return self._outputs(tensor)
@@ -390,12 +477,15 @@ class MjlabVectorEnv:
             self.delay[ids] = self.nominal_q
             self.previous_action[ids] = 0
             self.sim.data.ctrl[ids] = self.nominal_q
-            self.command[ids] = self._sample_commands(ids.numel())
+            if not self.cfg.crawl_phase:
+                self.command[ids] = self._sample_commands(ids.numel())
             self.phase[ids] = 0
             self.lift_ema[ids] = 0
             self.had_contact[ids] = 0
             self.steps[ids] = 0
             self._sample_physical_parameters(ids)
+            if self.cfg.crawl_phase:
+                self.command[ids] = self._sample_commands(ids.numel())
             self.sim.forward()
             self._sync()
             self.history[ids] = self._frame()[ids, None].repeat(1, self.cfg.history, 1)
@@ -421,8 +511,13 @@ class MjlabVectorEnv:
             / (speed.clamp(min=1e-8) * 0.1)
         ) * (speed >= 0.02)
         yaw = self.cfg.yaw_weight * torch.exp(-((local_w[:, 2] - self.command[:, 2]) ** 2) / 0.225**2)
+        ref = self.nominal_tips
+        if self.cfg.crawl_phase:
+            if self.footprint_ref is None:
+                self.footprint_ref = tips.clone()
+            ref = self.footprint_ref
         footprint = self.cfg.footprint_weight * torch.sum(
-            (tips - self.nominal_tips) ** 2 * self.footprint_axes,
+            (tips - ref) ** 2 * self.footprint_axes,
             dim=(1, 2),
         )
         qj = qpos[:, self.qidx]
@@ -459,6 +554,16 @@ class MjlabVectorEnv:
             wrapped = next_phase >= 2 * math.pi
             self.phase = torch.remainder(next_phase, 2 * math.pi)
             tip_v = (tips - old_tip) / self.cfg.control_dt
+            if self.cfg.crawl_phase:
+                data = self.sim.data
+                dv = data.cvel[:, self.tip_bodies] - data.cvel[:, self.palm_body, None]
+                radius = (
+                    data.site_xpos[:, self.tip_sites] - data.subtree_com[:, self.palm_body, None]
+                )
+                tip_v = _inverse_rotate(
+                    quat[:, None].expand(-1, 5, -1),
+                    dv[..., 3:] + torch.linalg.cross(dv[..., :3], radius),
+                )
             alpha = self.cfg.control_dt / (self.cfg.control_dt + 0.3)
             wave = torch.stack(
                 (
@@ -597,7 +702,7 @@ class MjlabVectorEnv:
         if audit_substeps:
             terminated |= substeps[1]
         truncated = self.steps >= round(self.cfg.episode_seconds / self.cfg.control_dt)
-        obs, state = self.history.flatten(1).clone(), self._state(contacts)
+        obs, state = self._observation().clone(), self._state(contacts)
         if tensor:
             return obs, state, reward, terminated, truncated, components
         reward_np = reward.detach().cpu().numpy().copy()

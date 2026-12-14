@@ -53,12 +53,18 @@ class EnvConfig:
     pad_max_elevation_deg: float = 15.0
     pad_load_scale_n: float = 1.0
     history: int = 8
+    crawl_phase: str = ""
+    palm_mass_range: tuple[float, float] = (1.0, 1.0)
+    palm_com_radius_m: float = 0.0
+    gyro_bias_radius: float = 0.0
     domain_randomization: bool = False
     device_reset_rng: bool = False
     friction_range: tuple[float, float] = (0.3, 1.3)
     gain_range: tuple[float, float] = (0.78, 1.22)
 
     def __post_init__(self):
+        if self.crawl_phase not in ("", "base", "adapt"):
+            raise ValueError("invalid crawl phase")
         if self.physics_dt <= 0 or self.control_dt <= 0 or self.episode_seconds <= 0:
             raise ValueError("physical time intervals must be positive")
         if not math.isclose(self.control_dt / self.physics_dt, round(self.control_dt / self.physics_dt)):
@@ -107,7 +113,18 @@ class WujiEnv:
             raise ValueError(self.cfg.task)
         if not model_path.exists():
             raise FileNotFoundError(f"{model_path}; run scripts/prepare_assets.py")
-        self.model = mujoco.MjModel.from_xml_path(str(model_path))
+        stance_path = STANCE
+        if self.cfg.crawl_phase:
+            from .crawl import CALIBRATION, DOMAIN_FIELDS, build_model, history_order
+
+            stance_path = CALIBRATION
+            self.model = build_model(self.cfg.crawl_phase == "adapt", model_path)
+            self.order = history_order(self.cfg.history)
+            self.domain = {k: getattr(self.model, k) for k in DOMAIN_FIELDS}
+            self.base_domain = {k: v.copy() for k, v in self.domain.items()}
+            self.footprint_ref = None
+        else:
+            self.model = mujoco.MjModel.from_xml_path(str(model_path))
         self.model.opt.timestep = self.cfg.physics_dt
         self.data = mujoco.MjData(self.model)
         self.rng = np.random.default_rng(seed)
@@ -159,7 +176,7 @@ class WujiEnv:
         self.base_bias = self.model.actuator_biasprm[:, 1].copy()
         self.ground_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "ground")
         self.palm_body = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "palm_link")
-        stance = json.loads(STANCE.read_text())
+        stance = json.loads(stance_path.read_text())
         self.nominal_q = np.asarray(stance["joint_positions_rad"], dtype=np.float64)
         if (
             self.nominal_q.shape != (20,)
@@ -176,6 +193,11 @@ class WujiEnv:
             or self.nominal_tips.shape != (5, 3)
         ):
             raise ValueError("invalid settled stance calibration")
+        if self.cfg.crawl_phase:
+            self.model.qpos0[:7] = stance["settled_root_pos_m"] + stance["settled_root_quat_wxyz"]
+            self.rotation = np.empty(9)
+            mujoco.mju_quat2Mat(self.rotation, self.control_offset)
+            self.rotation = self.rotation.reshape(3, 3)
         self.nominal_height = float(stance["settled_root_pos_m"][2])
         if self.cfg.pad_tilt_weight:
             from .distal_geometry import DistalGeometry
@@ -190,7 +212,8 @@ class WujiEnv:
     @property
     def state_dim(self):
         return (
-            self.model.nq
+            (20 + self.obs_dim if self.cfg.crawl_phase else 0)
+            + self.model.nq
             + self.model.nv
             + (3 + self.cfg.delay_steps + 1) * self.nj
             + 3
@@ -240,9 +263,25 @@ class WujiEnv:
 
     def set_command(self, command):
         self.command[:] = command
+        if self.cfg.crawl_phase:
+            self.history[-1, -3:] = self.command
         self.phase = 0.
         self.lift_ema.fill(0.)
         self.had_contact.fill(0.)
+
+    def _apply_domain(self):
+        from .crawl import apply_domain
+
+        self.model.geom_friction[self.tip_geoms] = self.base_tip_friction
+        self.model.geom_friction[self.tip_geoms, 0] = self.friction_scale
+        apply_domain(
+            self.domain,
+            self.base_domain,
+            self.params,
+            self.rotation,
+            self.cfg.crawl_phase == "adapt",
+        )
+        mujoco.mj_setConst(self.model, self.data)
 
     def reset(self):
         mujoco.mj_resetData(self.model, self.data)
@@ -254,6 +293,15 @@ class WujiEnv:
         self.model.geom_friction[self.tip_geoms] = self.base_tip_friction * self.friction_scale
         self.model.actuator_gainprm[:, 0] = self.base_gain * self.gain_scale
         self.model.actuator_biasprm[:, 1] = self.base_bias * self.gain_scale
+        if self.cfg.crawl_phase:
+            from .crawl import domain_bounds
+
+            if self.cfg.domain_randomization:
+                self.params = self.rng.uniform(*domain_bounds(self.cfg))
+            else:
+                self.friction_scale = 0.88
+                self.params = np.array([1.0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+            self._apply_domain()
         self.data.qpos[:] = self.model.qpos0
         self.data.qpos[self.qidx] = self.reference_q
         self.data.qvel[:] = 0
@@ -274,15 +322,28 @@ class WujiEnv:
 
     def snapshot(self):
         return {
-            "qpos": self.data.qpos.copy(), "qvel": self.data.qvel.copy(),
+            "qpos": self.data.qpos.copy(),
+            "qvel": self.data.qvel.copy(),
             "qacc_warmstart": self.data.qacc_warmstart.copy(),
-            "time": float(self.data.time), "ctrl": self.data.ctrl.copy(),
-            "target": self.target.copy(), "filtered": self.filtered.copy(),
-            "delay": self.delay.copy(), "previous_action": self.previous_action.copy(),
-            "command": self.command.copy(), "phase": self.phase,
-            "lift_ema": self.lift_ema.copy(), "had_contact": self.had_contact.copy(),
-            "history": self.history.copy(), "steps": self.steps,
-            "friction_scale": self.friction_scale, "gain_scale": self.gain_scale,
+            "time": float(self.data.time),
+            "ctrl": self.data.ctrl.copy(),
+            "target": self.target.copy(),
+            "filtered": self.filtered.copy(),
+            "delay": self.delay.copy(),
+            "previous_action": self.previous_action.copy(),
+            "command": self.command.copy(),
+            "phase": self.phase,
+            "lift_ema": self.lift_ema.copy(),
+            "had_contact": self.had_contact.copy(),
+            "history": self.history.copy(),
+            "steps": self.steps,
+            "friction_scale": self.friction_scale,
+            "gain_scale": self.gain_scale,
+            **(
+                dict(params=self.params.copy(), footprint_ref=self.footprint_ref)
+                if self.cfg.crawl_phase
+                else {}
+            ),
             "rng": self.rng.bit_generator.state,
         }
 
@@ -290,6 +351,11 @@ class WujiEnv:
         self.model.geom_friction[self.tip_geoms] = self.base_tip_friction * snapshot["friction_scale"]
         self.model.actuator_gainprm[:, 0] = self.base_gain * snapshot["gain_scale"]
         self.model.actuator_biasprm[:, 1] = self.base_bias * snapshot["gain_scale"]
+        if self.cfg.crawl_phase:
+            self.params = snapshot["params"].copy()
+            self.footprint_ref = snapshot["footprint_ref"]
+            self.friction_scale = snapshot["friction_scale"]
+            self._apply_domain()
         mujoco.mj_resetData(self.model, self.data)
         for name in ("qpos", "qvel", "qacc_warmstart", "ctrl"):
             getattr(self.data, name)[:] = snapshot[name]
@@ -331,6 +397,8 @@ class WujiEnv:
         q = self.data.qpos[3:7]
         gravity = quat_rotate_inverse(q, np.array([0.0, 0.0, -1.0]))
         angvel = self.data.qvel[3:6].copy()
+        if self.cfg.crawl_phase:
+            angvel += self.params[8:]
         return np.concatenate(
             [
                 self.data.qpos[self.qidx] - self.reference_q,
@@ -342,6 +410,8 @@ class WujiEnv:
         )
 
     def observation(self):
+        if self.cfg.crawl_phase:
+            return self.history.ravel()[self.order].astype(np.float32)
         return self.history.reshape(-1).astype(np.float32).copy()
 
     def state(self):
@@ -363,6 +433,11 @@ class WujiEnv:
                 tip_force,
                 [float(palm), float(other)],
                 [self.friction_scale, self.gain_scale],
+                *(
+                    [self.data.qfrc_actuator[6:], self.observation()]
+                    if self.cfg.crawl_phase
+                    else []
+                ),
             ]
         ).astype(np.float32)
 
@@ -384,9 +459,12 @@ class WujiEnv:
         )
         yaw = self.cfg.yaw_weight * math.exp(-((local_w[2] - self.command[2]) ** 2) / 0.225**2)
         tilt = -np.sum(gravity[:2] ** 2)
-        footprint = self.cfg.footprint_weight * np.sum(
-            (tips - self.nominal_tips) ** 2 * self.cfg.footprint_axes
-        )
+        ref = self.nominal_tips
+        if self.cfg.crawl_phase:
+            if self.footprint_ref is None:
+                self.footprint_ref = tips.copy()
+            ref = self.footprint_ref
+        footprint = self.cfg.footprint_weight * np.sum((tips - ref) ** 2 * self.cfg.footprint_axes)
         clearance = -(max(0.0, 0.06 - self.data.qpos[2]) ** 2) * 10
         smooth = -0.01 * np.sum((action - self.previous_action) ** 2)
         action_penalty = -0.001 * np.sum(action**2)
@@ -427,6 +505,13 @@ class WujiEnv:
             wrapped = next_phase >= 2 * np.pi
             self.phase = next_phase % (2 * np.pi)
             tip_v = (tips - old_tip) / self.cfg.control_dt
+            if self.cfg.crawl_phase:
+                # cvel is expressed in world about the common subtree COM.
+                dv = self.data.cvel[self.distal_bodies] - self.data.cvel[self.palm_body]
+                r = self.data.site_xpos[self.tip_sites] - self.data.subtree_com[self.palm_body]
+                tip_v = np.array(
+                    [quat_rotate_inverse(q, v) for v in dv[:, 3:] + np.cross(dv[:, :3], r)]
+                )
             alpha = self.cfg.control_dt / (self.cfg.control_dt + 0.3)
             wave = np.stack(
                 [np.cos(self.phase) * tip_v[:, 2], -np.sin(self.phase) * tip_v[:, 2]], -1

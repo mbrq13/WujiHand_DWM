@@ -264,13 +264,22 @@ def parity(args):
     contact_xyz_errors = []
     contact_differences = surface_differences = safety_mismatches = 0
     for _ in range(args.steps):
-        warm = torch.as_tensor(cpu.data.qacc_warmstart[None].copy(), dtype=torch.float32)
-        warp.restore_states(
-            torch.from_numpy(state[None]),
-            torch.from_numpy(obs[None]),
-            warm,
-            torch.tensor([cpu.steps]),
-        )
+        if cpu.cfg.crawl_phase:
+            # The flat replay state omits the lane-specific footprint and domain.
+            snapshot = warp.snapshot()
+            source = cpu.snapshot()
+            for group in ("physical", "memory"):
+                for key, values in snapshot[group].items():
+                    values[0] = source[key]
+            warp.restore(snapshot, tensor=True)
+        else:
+            warm = torch.as_tensor(cpu.data.qacc_warmstart[None].copy(), dtype=torch.float32)
+            warp.restore_states(
+                torch.from_numpy(state[None]),
+                torch.from_numpy(obs[None]),
+                warm,
+                torch.tensor([cpu.steps]),
+            )
         action = actor(torch.from_numpy(obs[None])).numpy()
         obs, state, _, fell, timeout, info = cpu.step(action[0], audit_substeps=True)
         _, _, _, warp_fell, _, components = warp.step(action, tensor=True, audit_substeps=True)

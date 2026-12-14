@@ -1,0 +1,9 @@
+extends: ppo_locomotion_baseline.yaml
+ppo_action_distribution: clipped_normal
+env:
+  crawl_phase: base
+  task: omni
+  action_limit: 3.0
+  domain_randomization: true
+  friction_range: [0.30, 1.30]
+  gain_range: [0.78, 1.22]

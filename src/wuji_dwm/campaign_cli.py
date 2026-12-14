@@ -110,6 +110,21 @@ def submit(modal, volume, path, args, *, prior=None):
             settings = yaml.safe_load(b"".join(volume.read_file(remote_path.as_posix())))
         else:
             settings = load_config(args.config)
+        if settings.get("env", {}).get("crawl_phase") == "adapt":
+            if args.operation != "start" or not args.crawl_source:
+                raise ValueError("start crawl_adapt with --crawl-source <completed crawl_base>")
+            source_path = campaign_path(args.crawl_source)
+            origin, status = inspect_campaign(volume, source_path)
+            if (
+                origin.get("config") != "crawl_base"
+                or origin["seed"] != args.seed
+                or status["state"] not in TERMINAL
+                or status["checkpoint"]["iteration"] != 7999
+            ):
+                raise ValueError("expected a completed crawl_base with matching seed")
+            settings["crawl_checkpoint"] = f"/results/{source_path}/run/final_checkpoint.pt"
+        elif getattr(args, "crawl_source", None):
+            raise ValueError("--crawl-source is only valid for crawl_adapt")
         if args.operation == "refine":
             import re
             from hashlib import sha256
@@ -285,6 +300,8 @@ def add_commands(parser):
                                  else "ppo_locomotion_f60")
             command.add_argument("--seed", type=int, default=43)
             command.add_argument("--max-iterations", type=int, help="cap training updates in the new campaign")
+        if operation == "start":
+            command.add_argument("--crawl-source")
         if operation == "refine":
             command.add_argument("--source-campaign", required=True)
             command.add_argument("--source-checkpoint", help="defaults to the CPU-approved actor")

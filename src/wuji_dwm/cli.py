@@ -20,8 +20,15 @@ def load_actor(run_dir, checkpoint="checkpoint.pt"):
     cfg = ck["config"]
     env = WujiEnv(EnvConfig(**cfg["env"]))
     actor = Actor(
-        env.obs_dim, tuple(cfg.get("actor_hidden", [512, 256, 128])),
-        squash_limit=env.cfg.action_limit if cfg.get("ppo_action_distribution") == "tanh_normal" else None,
+        env.obs_dim,
+        tuple(cfg.get("actor_hidden", [512, 256, 128])),
+        elu=bool(env.cfg.crawl_phase),
+        clip_limit=env.cfg.action_limit
+        if cfg.get("ppo_action_distribution") == "clipped_normal"
+        else 1.0,
+        squash_limit=env.cfg.action_limit
+        if cfg.get("ppo_action_distribution") == "tanh_normal"
+        else None,
     )
     actor.load_state_dict(ck["actor"])
     actor.eval()
@@ -31,7 +38,13 @@ def load_actor(run_dir, checkpoint="checkpoint.pt"):
 def load_exported(path):
     payload = torch.load(path, map_location="cpu", weights_only=False)
     obs_dim = int(payload["config"].get("history", 8)) * 49
-    actor = Actor(obs_dim, tuple(payload["actor_hidden"]), squash_limit=payload.get("squash_limit"))
+    actor = Actor(
+        obs_dim,
+        tuple(payload["actor_hidden"]),
+        squash_limit=payload.get("squash_limit"),
+        clip_limit=payload.get("clip_limit", 1.0),
+        elu=payload.get("elu", False),
+    )
     actor.load_state_dict(payload["actor"])
     actor.eval()
     return actor, payload["config"]
@@ -66,6 +79,7 @@ def play(actor, cfg):
             command = [keys["forward"], keys["lateral"], 0]
             if not np.array_equal(env.command, command):
                 env.set_command(command)
+                obs = env.observation()
             with torch.no_grad():
                 action = actor(torch.as_tensor(obs)[None]).squeeze(0).numpy()
             obs, _, _, done, trunc, _ = env.step(action)
@@ -253,6 +267,8 @@ def main():
                     config=cfg["env"],
                     actor_hidden=cfg.get("actor_hidden", [512, 256, 128]),
                     squash_limit=actor.squash_limit,
+                    clip_limit=actor.clip_limit,
+                    elu=actor.elu,
                 ),
                 a.output,
             )

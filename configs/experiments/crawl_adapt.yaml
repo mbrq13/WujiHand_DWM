@@ -1,0 +1,7 @@
+extends: crawl_base.yaml
+env:
+  crawl_phase: adapt
+  lift_weight: 0.625
+yaw_start_per_env: 0
+max_iterations: 5000
+max_physical_steps: 491520000
