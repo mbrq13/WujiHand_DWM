@@ -27,6 +27,7 @@ def reward(
     dt=0.02,
     action_limit=1.0,
     reward_config=None,
+    tip_velocity=None,
 ):
     """Returns per-step reward and its named components in Torch."""
     L = layout
@@ -78,7 +79,7 @@ def reward(
         actuator_force = effort_gain * gain_scale * position_error
         if effort_limit is not None:
             actuator_force = torch.maximum(
-                torch.minimum(actuator_force, effort_limit[:, 1]), effort_limit[:, 0]
+                torch.minimum(actuator_force, effort_limit[..., 1]), effort_limit[..., 0]
             )
     effort = -2.5e-5 * actuator_force.square().sum(-1)
     acceleration = (
@@ -124,7 +125,7 @@ def reward(
         terms["lift"] = lift_weight * 0.015 * (
             swing_gate * next_state[..., L.had_contact] * u.square() * (3 - 2 * u)
         ).sum(-1)
-        tip_v = (tip - prev_tip) / dt
+        tip_v = (tip - prev_tip) / dt if tip_velocity is None else tip_velocity
         direction = (tip_v[..., :2] * command[..., None, :2]).sum(-1) / speed[..., None].clamp(
             min=1e-6
         )

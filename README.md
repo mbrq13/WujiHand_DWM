@@ -1,5 +1,7 @@
 # WUJI Hand DWM
 
+[Revisión de crawl, baseline DWM desde cero y pruebas CPU/CUDA](docs/CRAWL_DWM.md) · [Resultados históricos](docs/CRAWL_DWM_EVIDENCIA.md) · [Comparación científica](docs/CRAWL_DWM_LITERATURA.md)
+
 **Can a robotic hand learn to move on its fingertips using a differentiable world model?** This research prototype adapts the world-model control loop of [SuperMimic](https://github.com/HybridRobotics/supermimic) to a right WUJI hand in MuJoCo, with the self-supported locomotion task motivated by [*Fingers as Legs*](https://arxiv.org/abs/2609.17172).
 
 > **Current status:** the simulated starting stance and training pipeline work. A reliable learned walking policy has **not** been demonstrated. Results below are simulation experiments, not hardware results.

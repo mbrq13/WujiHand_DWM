@@ -1,0 +1,15 @@
+# Standalone protocol, only environment and schedule come from crawl_base.
+environment: crawl_base
+seed: 43
+controls: 64
+block: 32
+wm_horizon: 4
+actor_horizon: 8
+batch: 8
+wm_updates: 2
+replay_blocks: 16
+noise_std: 0.35
+noise_rho: 0.85
+actor_lr: 0.00001
+wm_lr: 0.0002
+audit_horizon: 8

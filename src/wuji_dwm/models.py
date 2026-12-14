@@ -82,7 +82,7 @@ def qintegrate(q, omega, dt):
 class StateLayout:
     """Flat simulator state offsets, derived from the action and delay sizes."""
 
-    def __init__(self, joints=20, delay_steps=1):
+    def __init__(self, joints=20, delay_steps=1, physical_dim=2):
         self.joints = joints
         self.delay_steps = delay_steps
         offsets = [
@@ -101,7 +101,7 @@ class StateLayout:
             ("tip_force", 5),
             ("palm_contact", 1),
             ("other_contact", 1),
-            ("physical_params", 2),
+            ("physical_params", physical_dim),
         ]
         start = 0
         for name, width in offsets:
@@ -225,7 +225,7 @@ class Dynamics(nn.Module):
             persistent=False,
         )
         rep_dim = 10 + 2 * layout.joints
-        physical_context_dim = 15 + 12 + 2  # tip pose, contacts, forces, friction and gain
+        physical_context_dim = 15 + 12 + layout.physical_params.stop - layout.physical_params.start
         self.state_norm = RunningNorm(
             rep_dim + physical_context_dim + (5 if geometry_features else 0)
         )
@@ -283,6 +283,10 @@ class Dynamics(nn.Module):
         effective_error = filtered - state[..., self.layout.qpos][..., 7:]
         self.action_norm.update(effective_error.detach())
 
+    def vertical_velocity(self, state, tip, joints, velocity):
+        delta = ((tip - state[..., self.layout.tip]) / self.dt).unflatten(-1, (5, 3))
+        return qrot(qconj(self.control_offset).expand(*delta.shape[:-1], 4), delta)[..., 2]
+
     def forward(self, state, action, limits=None):
         L = self.layout
         qpos, qvel = state[..., L.qpos], state[..., L.qvel]
@@ -323,9 +327,7 @@ class Dynamics(nn.Module):
             next_phase = phase + 2 * math.pi * frequency * self.dt
             wrapped = next_phase >= 2 * math.pi
             phase = torch.remainder(next_phase, 2 * math.pi)
-            tip_delta = ((tip - state[..., L.tip]) / self.dt).reshape(*tip.shape[:-1], 5, 3)
-            control_quat = qconj(self.control_offset).expand(*tip_delta.shape[:-1], 4)
-            tip_vz = qrot(control_quat, tip_delta)[..., 2]
+            tip_vz = self.vertical_velocity(state, tip, next_qj, next_vel[..., 6:])
             wave = torch.stack([torch.cos(phase) * tip_vz, -torch.sin(phase) * tip_vz], -1)
             ema = (1 - self.dt / (self.dt + 0.3)) * ema + self.dt / (self.dt + 0.3) * wave
             soft_loaded = contact * torch.sigmoid((tip_force - 0.15) / 0.03)

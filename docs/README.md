@@ -1,6 +1,8 @@
 # Documentation
 
-The [2026-12-12 research audit](RESEARCH_AUDIT_20261212.md) records the latest
+The [crawl DWM review and standalone baseline](CRAWL_DWM.md) cover the 2026-12-14 audit, experiments and proposed estimator.
+
+The [2026-12-12 research audit](RESEARCH_AUDIT_20261212.md) records earlier
 physical diagnostics, motor exploration, persistent datasets and H100 experiments.
 
 The [project README](../README.md) is the public overview. These notes contain the implementation and reproduction details.
