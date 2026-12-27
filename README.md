@@ -1,61 +1,88 @@
 # WUJI Hand DWM
 
-[Revisión de crawl, baseline DWM desde cero y pruebas CPU/CUDA](docs/CRAWL_DWM.md) · [Resultados históricos](docs/CRAWL_DWM_EVIDENCIA.md) · [Comparación científica](docs/CRAWL_DWM_LITERATURA.md)
+**Learning fingertip locomotion with a differentiable world model.**
 
-**Can a robotic hand learn to move on its fingertips using a differentiable world model?** This research prototype adapts the world-model control loop of [SuperMimic](https://github.com/HybridRobotics/supermimic) to a right WUJI hand in MuJoCo, with the self-supported locomotion task motivated by [*Fingers as Legs*](https://arxiv.org/abs/2609.17172).
+Can a robotic hand follow a velocity command while supporting itself on its fingertips? This project builds that task for a floating-base WUJI hand in MuJoCo. It uses PPO as a baseline and studies whether a learned dynamics model can provide useful control updates when the fingers unload, lift and touch down.
 
-> **Current status:** the simulated starting stance and training pipeline work. A reliable learned walking policy has **not** been demonstrated. Results below are simulation experiments, not hardware results.
+[Results](#results) · [Method](#method) · [Quickstart](#quickstart) · [Technical evidence](docs/EVIDENCE.md) · [Documentation](docs/README.md)
 
 <p align="center">
-  <img src="docs/assets/stance/nominal_front.png" alt="Front view of the five-fingertip WUJI starting stance in MuJoCo" width="48%">
-  <img src="docs/assets/stance/nominal_side.png" alt="Side view of the WUJI starting stance in MuJoCo" width="48%">
+  <img src="docs/assets/overview/ppo-crawl-preview.webp" width="720" alt="The WUJI hand moves across a tiled floor using a PPO policy in MuJoCo simulation">
+  <br>
+  <em>PPO baseline in MuJoCo. Six-second excerpt from a 20-second evaluation.</em>
+  <br>
+  <a href="docs/assets/overview/ppo-crawl-2099.mp4">Watch the full rollout</a>
 </p>
-<p align="center"><em>Calibrated 302r10 starting stance: all five fingertips support the hand before policy training.</em></p>
 
-## The idea
+> **Research status.** The calibrated stance and PPO baseline are demonstrated in simulation. Robust locomotion learned with the DWM, sample-efficiency gains and hardware transfer remain open.
 
-A walking hand must repeatedly free a finger while the other four support its body. This repository builds that problem in a first-generation [WUJI MuJoCo model](https://github.com/wuji-technology/mujoco-sim), then explores whether a learned dynamics model can help train a controller with fewer physical simulator interactions. The controller receives a velocity command; there is no prescribed stepping sequence or reference motion.
+## Results
+
+| Experiment | What the evidence shows |
+| --- | --- |
+| **Starting stance** | The 302r10 stance held five fingertip contacts for **20 s** with **0.173 mm** of base drift. Each finger passed a separate lift-and-replant probe. [Calibration study](docs/STANCE_OPTIMIZATION.md) |
+| **PPO baseline** | The selected checkpoint advanced **81.6 cm in 20 s** along the initial heading at a **5 cm/s** command, with zero falls and zero forbidden contacts. The middle fingertip carried load for **0.1%** of that episode. In **2 of 16** randomized episodes, all five fingers met the loaded-participation criterion. [Evaluation](docs/EVIDENCE.md#ppo-baseline) |
+| **Differentiable model (DWM)** | A standalone implementation trains the dynamics and actor from scratch. Short CPU and CUDA learner runs exercised the pipeline. A later Warp/CUDA pilot completed **6,144 simulated controls** and exposed a gap between the imagined action gradients and the response measured in MuJoCo. [Model audit](docs/EVIDENCE.md#differentiable-world-model) |
+
+<p align="center">
+  <img src="docs/assets/overview/ppo-crawl-2099-evidence.png" width="720" alt="PPO traveled 81.6 cm versus a 100 cm command reference. The middle finger was loaded for only 0.1 percent of the episode.">
+  <br>
+  <em>One deterministic PPO episode. The shaded intervals mark when each fingertip is loaded.</em>
+</p>
+
+## Method
+
+The simulated hand has a floating base and 20 actuated joints. The policy observes joint angles, projected gravity, angular velocity, previous actions and the velocity command over eight time steps. It updates joint targets at **50 Hz**. MuJoCo advances four **5 ms** substeps per control. The task rewards command tracking and measures fingertip contact and load during evaluation. [Environment](docs/WUJI_ENVIRONMENT.md) · [PPO protocol](docs/CRAWL_PPO.md)
+
+<p align="center">
+  <img src="docs/assets/overview/stance-302r10-evidence.png" width="660" alt="MuJoCo side view of the hand and a plan view of the measured support polygon with labeled fingertips and center of mass">
+  <br>
+  <em>Calibrated 302r10 stance. The measured footprint locates the five support points and the center of mass.</em>
+</p>
+
+The standalone crawl DWM learns changes in generalized velocities plus contact probabilities and fingertip forces. It combines those predictions with analytical kinematics and controller state to roll the hand forward. Backpropagation through those short rollouts updates the actor. PPO updates its policy from transitions collected directly in simulation.
 
 ```mermaid
-flowchart LR
-    A[WUJI hand<br/>physical MuJoCo] -->|transitions| B[Replay data]
-    B --> C[Learned<br/>world model]
-    C -->|predicted trajectories| D[Actor update<br/>through the model]
-    D --> E[Velocity-command policy]
-    E -->|joint targets| A
-    A --> F[PPO baseline]
-    A -.-> G[Experimental physical-gradient update]
+flowchart TD
+    sim["MuJoCo · WUJI hand"] --> replay["Simulated transitions"]
+    replay --> model["Differentiable dynamics and contacts"]
+    model --> rollout["Predicted rollouts · 8 controls"]
+    rollout --> actor["DWM policy update"]
+    replay --> ppo["PPO policy update"]
+    actor --> eval["MuJoCo evaluation · progress, tracking and contacts"]
+    ppo --> eval
 ```
 
-The world model predicts generalized-coordinate dynamics and contact-related signals. The actor learns through short model rollouts with backpropagation through time; PPO provides a physical-simulation baseline. A separate experimental path tests physical gradients. [Architecture](docs/ARCHITECTURE.md) · [World model](docs/WORLD_MODEL.md) · [Training method](docs/BPTT_TRAINING.md)
+[Architecture](docs/ARCHITECTURE.md) · [Standalone crawl DWM](docs/CRAWL_DWM.md) · [Actor training](docs/BPTT_TRAINING.md)
 
-## What has been tested
+## Quickstart
 
-| Milestone | Evidence | Reading |
-| --- | --- | --- |
-| Starting stance | Five fingertip contacts held for **20 s** with fixed targets and **0.173 mm** root drift; each finger passed an individual lift-and-replant probe. | [Stance study](docs/STANCE_OPTIMIZATION.md) |
-| World-model training | Replay, multi-step prediction, contact outputs and differentiable actor updates run in local and GPU probes. Prediction under learned actions still needs stronger validation. | [Model diagnostics](docs/WORLD_MODEL.md) |
-| Learned control | An H100 DWM run collected **1.18M physical transitions**; its final policy fell after 34 steps in CPU evaluation. An exploratory physical-gradient run moved forward in three 20 s evaluations but made forbidden contacts on **892–952 of 1,000 steps** per episode. Neither is a walking result. | [Experiment log and video](docs/EXPERIMENTS.md#exploratory-physical-gradient-run) |
+Install Python 3.13 and [uv](https://docs.astral.sh/uv/). Run from the repository root:
 
-[▶ Watch the 20 s exploratory rollout](docs/assets/experiments/20261207_dmo_final_rollout.mp4) · [View its learning curves](docs/assets/experiments/20261207_dmo_learning_curves.png). The video shows a failed research probe with persistent forbidden contacts.
+```bash
+python3 scripts/download_dependencies.py
+uv sync --frozen
+uv run --frozen python scripts/prepare_assets.py
+uv run --frozen wuji-dwm smoke --steps 100
+```
 
-<p align="center">
-  <img src="docs/assets/stance/nominal_top_labeled.png" alt="Top view of the WUJI hand and diagram of the five fingertip support polygon" width="88%">
-</p>
-<p align="center"><em>The five-contact footprint and center of mass in the stance-aligned frame.</em></p>
+Run the standalone crawl DWM on CPU. Choose a fresh output path for each run.
 
-## Research checklist
+```bash
+OMP_NUM_THREADS=1 uv run --frozen python -m wuji_dwm.crawl_dwm \
+  --output outputs/crawl-dwm-smoke
+```
 
-- [x] Build the floating-base hand environment and calibrate a five-contact initial stance.
-- [x] Implement physical PPO, a generalized-coordinate world model and model-based actor training.
-- [x] Run bounded GPU training probes and record physical evaluations.
-- [ ] Validate multi-step model predictions and action gradients across contact changes.
-- [ ] Learn stable, command-following fingertip locomotion without forbidden contacts.
-- [ ] Compare PPO and world-model control across multiple seeds and equal physical-interaction budgets.
-- [ ] Calibrate actuator response and payload before making hardware-transfer claims.
+This run collects 64 controls and writes a JSON interaction ledger and a model snapshot. See the [quickstart](docs/QUICKSTART.md) for training, evaluation and video commands, and the [technical evidence](docs/EVIDENCE.md#evaluation-commands) for the published traces and evaluation settings.
 
-## Explore and reproduce
+## Open experiments
 
-Start with the [local quickstart](docs/QUICKSTART.md) or the [independent PPO and DWM pipelines on H100](docs/H100_PIPELINES.md). Detailed commands, dependencies, cloud runs and evaluation live in the [documentation index](docs/README.md). The repository tracks the stance figures and a small exploratory evaluation video; training checkpoints and bulk replay data remain outside Git.
+1. **Validate action response at contact changes.** Compare predicted changes in load and return against paired perturbations in MuJoCo, with held-out states and several rollout horizons.
+2. **Compare DWM and PPO from scratch.** Use matched training seeds and count simulator interactions for collection, verification and evaluation. Report tracking, progress, falls and loaded participation alongside reward.
+3. **Calibrate for hardware.** Measure actuator response under load, mass and center of mass before assessing transfer to the physical hand.
 
-**Research basis:** [SuperMimic](https://github.com/HybridRobotics/supermimic) for the differentiable world-model training approach; [*Fingers as Legs*](https://arxiv.org/abs/2609.17172) for the hand-locomotion task and reward inspiration; [WUJI MuJoCo model](https://github.com/wuji-technology/mujoco-sim) for the simulated hand. This is an independent adaptation, not a reproduction of either paper. See [upstream adaptation](docs/UPSTREAM_ADAPTATION.md), [third-party notices](THIRD_PARTY_NOTICES.md) and [license](LICENSE).
+[Experimental design](docs/CRAWL_DWM.md#diseño-de-falsación) · [Historical audit](docs/CRAWL_DWM_EVIDENCIA.md)
+
+## References
+
+[SuperMimic](https://github.com/HybridRobotics/supermimic) informs the differentiable training loop. [Fingers as Legs](https://arxiv.org/abs/2609.17172) motivates the self-supported locomotion task. The simulated hand is based on the [WUJI MuJoCo model](https://github.com/wuji-technology/mujoco-sim). This repository develops an independent adaptation. See [upstream adaptation](docs/UPSTREAM_ADAPTATION.md), [third-party notices](THIRD_PARTY_NOTICES.md) and the [Apache 2.0 license](LICENSE).

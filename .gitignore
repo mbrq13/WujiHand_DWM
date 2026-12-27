@@ -17,6 +17,7 @@ wandb/
 *.pth
 *.mp4
 !docs/assets/experiments/*.mp4
+!docs/assets/overview/ppo-crawl-2099.mp4
 *.avi
 *.npy
 *.npz

@@ -10,6 +10,7 @@ The [project README](../README.md) is the public overview. These notes contain t
 | Topic | Document |
 | --- | --- |
 | Local installation and first run | [Quickstart](QUICKSTART.md) |
+| Results, rollout traces and evaluation protocol | [Technical evidence](EVIDENCE.md) |
 | Starting pose, contact search and figures | [Stance optimization](STANCE_OPTIMIZATION.md) |
 | Simulation, controller and observation | [WUJI environment](WUJI_ENVIRONMENT.md) |
 | Components and data flow | [Architecture](ARCHITECTURE.md) |

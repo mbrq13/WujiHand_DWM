@@ -1,0 +1,551 @@
+{
+  "training_seed": 43,
+  "checkpoint_label": 2099,
+  "selection": "CPU-selected PPO Base checkpoint from the yaw-pilot campaign",
+  "evaluation_backend": "MuJoCo CPU",
+  "evaluation_seed": 34043,
+  "common_weights": {
+    "footprint_weight": -30.0,
+    "lift_weight": 0.625,
+    "direction_weight": -0.5,
+    "yaw_weight": 0.5
+  },
+  "load_threshold_n": 0.15,
+  "finger_order": [
+    "thumb",
+    "index",
+    "middle",
+    "ring",
+    "little"
+  ],
+  "five_finger_participation": "Every finger has at least three loaded touchdowns and is loaded for at least 5% of the episode.",
+  "fixed": {
+    "episode": 0,
+    "command": [
+      0.05,
+      0.0,
+      0.0
+    ],
+    "tip_friction": 0.88,
+    "effort_scale": 1.0,
+    "survival_seconds": 20.0,
+    "fell": false,
+    "forbidden_contact_substeps": 0,
+    "forward_distance": 0.8163236266452691,
+    "task_speed_m_s": 0.04136751076143828,
+    "loaded": {
+      "touchdowns": [
+        101,
+        127,
+        0,
+        62,
+        44
+      ],
+      "contact_fraction": [
+        0.579,
+        0.641,
+        0.001,
+        0.506,
+        0.517
+      ]
+    }
+  },
+  "randomized": [
+    {
+      "episode": 0,
+      "command": [
+        0.017134636795734296,
+        -0.040919422857351145,
+        0.15582401364163462
+      ],
+      "tip_friction": 0.3177987109266361,
+      "effort_scale": 1.103521734744217,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": 0.266548875598265,
+      "task_speed_m_s": 0.037146600482563505,
+      "loaded": {
+        "touchdowns": [
+          156,
+          118,
+          0,
+          82,
+          60
+        ],
+        "contact_fraction": [
+          0.602,
+          0.845,
+          0.001,
+          0.472,
+          0.495
+        ]
+      }
+    },
+    {
+      "episode": 1,
+      "command": [
+        0.06725543110082638,
+        -0.04492120032105579,
+        -0.17029494448919236
+      ],
+      "tip_friction": 0.9743129503921804,
+      "effort_scale": 1.3353336551895716,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": -0.09365819419152291,
+      "task_speed_m_s": 0.05255472698466011,
+      "loaded": {
+        "touchdowns": [
+          87,
+          83,
+          7,
+          69,
+          55
+        ],
+        "contact_fraction": [
+          0.567,
+          0.522,
+          0.009,
+          0.485,
+          0.499
+        ]
+      }
+    },
+    {
+      "episode": 2,
+      "command": [
+        0.13794438025996764,
+        -0.09677511419228702,
+        0.2808441991573181
+      ],
+      "tip_friction": 1.0394117831652134,
+      "effort_scale": 1.0167640707831098,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": 0.3157565449996307,
+      "task_speed_m_s": 0.0918838900576797,
+      "loaded": {
+        "touchdowns": [
+          136,
+          145,
+          27,
+          130,
+          83
+        ],
+        "contact_fraction": [
+          0.444,
+          0.46,
+          0.037,
+          0.355,
+          0.452
+        ]
+      }
+    },
+    {
+      "episode": 3,
+      "command": [
+        0.11138648112241142,
+        0.05821736034179875,
+        0.3573816172347813
+      ],
+      "tip_friction": 0.874980447613418,
+      "effort_scale": 1.1083166487458418,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": -0.5839357892740905,
+      "task_speed_m_s": 0.10081309466377017,
+      "loaded": {
+        "touchdowns": [
+          96,
+          201,
+          0,
+          132,
+          90
+        ],
+        "contact_fraction": [
+          0.543,
+          0.383,
+          0.001,
+          0.44,
+          0.403
+        ]
+      }
+    },
+    {
+      "episode": 4,
+      "command": [
+        0.10195334686970692,
+        0.09354880576153304,
+        0.09966283210721721
+      ],
+      "tip_friction": 0.421463672552895,
+      "effort_scale": 1.167568088333351,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": 1.6459726125808973,
+      "task_speed_m_s": 0.12252318033242818,
+      "loaded": {
+        "touchdowns": [
+          107,
+          252,
+          0,
+          116,
+          70
+        ],
+        "contact_fraction": [
+          0.517,
+          0.56,
+          0.001,
+          0.444,
+          0.425
+        ]
+      }
+    },
+    {
+      "episode": 5,
+      "command": [
+        0.06454661887947365,
+        -0.01551803127652232,
+        -0.4278239425140266
+      ],
+      "tip_friction": 0.5830157952402015,
+      "effort_scale": 1.2269215168453174,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": 0.14263402172963496,
+      "task_speed_m_s": 0.05192223730587382,
+      "loaded": {
+        "touchdowns": [
+          108,
+          109,
+          40,
+          93,
+          56
+        ],
+        "contact_fraction": [
+          0.521,
+          0.531,
+          0.048,
+          0.468,
+          0.502
+        ]
+      }
+    },
+    {
+      "episode": 6,
+      "command": [
+        0.08749066333041486,
+        0.08986025782666057,
+        -0.09728128896422389
+      ],
+      "tip_friction": 0.8044445138523237,
+      "effort_scale": 1.1927969589720129,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": 0.8884355076303583,
+      "task_speed_m_s": 0.10356279313668278,
+      "loaded": {
+        "touchdowns": [
+          92,
+          188,
+          0,
+          96,
+          78
+        ],
+        "contact_fraction": [
+          0.514,
+          0.426,
+          0.001,
+          0.481,
+          0.445
+        ]
+      }
+    },
+    {
+      "episode": 7,
+      "command": [
+        0.05023726807445419,
+        0.021940340475994524,
+        -0.3771959654474608
+      ],
+      "tip_friction": 0.8982286004494637,
+      "effort_scale": 1.1063294876283232,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": 0.15526262887790412,
+      "task_speed_m_s": 0.04778122420703074,
+      "loaded": {
+        "touchdowns": [
+          100,
+          144,
+          0,
+          90,
+          54
+        ],
+        "contact_fraction": [
+          0.566,
+          0.566,
+          0.001,
+          0.512,
+          0.492
+        ]
+      }
+    },
+    {
+      "episode": 8,
+      "command": [
+        0.12182104623100776,
+        -0.015629060632946112,
+        0.17632804266024976
+      ],
+      "tip_friction": 0.8430033818730023,
+      "effort_scale": 1.394415444257818,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": 1.579541231786352,
+      "task_speed_m_s": 0.08137818879541496,
+      "loaded": {
+        "touchdowns": [
+          99,
+          111,
+          0,
+          116,
+          71
+        ],
+        "contact_fraction": [
+          0.522,
+          0.493,
+          0.001,
+          0.418,
+          0.491
+        ]
+      }
+    },
+    {
+      "episode": 9,
+      "command": [
+        0.10135908624927815,
+        0.15034125431527437,
+        -0.11111199034501901
+      ],
+      "tip_friction": 0.40977000018338267,
+      "effort_scale": 1.0450705962675282,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": 1.947433687888576,
+      "task_speed_m_s": 0.12857030283927742,
+      "loaded": {
+        "touchdowns": [
+          101,
+          248,
+          7,
+          123,
+          76
+        ],
+        "contact_fraction": [
+          0.503,
+          0.488,
+          0.009,
+          0.425,
+          0.401
+        ]
+      }
+    },
+    {
+      "episode": 10,
+      "command": [
+        0.13085716835720698,
+        -0.00917052919062658,
+        0.2019008326099842
+      ],
+      "tip_friction": 1.055136742236244,
+      "effort_scale": 1.2807051231778632,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": 0.7184590095761776,
+      "task_speed_m_s": 0.09001291651473312,
+      "loaded": {
+        "touchdowns": [
+          122,
+          97,
+          2,
+          119,
+          74
+        ],
+        "contact_fraction": [
+          0.465,
+          0.458,
+          0.003,
+          0.441,
+          0.504
+        ]
+      }
+    },
+    {
+      "episode": 11,
+      "command": [
+        0.06264357126822778,
+        -0.011021984335951557,
+        -0.4080050319043616
+      ],
+      "tip_friction": 0.7333803190920236,
+      "effort_scale": 1.4606546952471504,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": 0.12860972438393123,
+      "task_speed_m_s": 0.05026620569216504,
+      "loaded": {
+        "touchdowns": [
+          115,
+          113,
+          42,
+          86,
+          54
+        ],
+        "contact_fraction": [
+          0.529,
+          0.506,
+          0.053,
+          0.487,
+          0.511
+        ]
+      }
+    },
+    {
+      "episode": 12,
+      "command": [
+        0.0849317675183172,
+        -0.11447521281100767,
+        -0.35784733370471
+      ],
+      "tip_friction": 1.166521960880972,
+      "effort_scale": 1.0966704441193453,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": 1.4916497710569852,
+      "task_speed_m_s": 0.07827264844914583,
+      "loaded": {
+        "touchdowns": [
+          138,
+          93,
+          49,
+          95,
+          89
+        ],
+        "contact_fraction": [
+          0.481,
+          0.516,
+          0.099,
+          0.312,
+          0.545
+        ]
+      }
+    },
+    {
+      "episode": 13,
+      "command": [
+        0.11967201303622456,
+        -0.07787225563529102,
+        0.35148696367338245
+      ],
+      "tip_friction": 0.7676721326120923,
+      "effort_scale": 1.1252100831895824,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": 0.026825072885517134,
+      "task_speed_m_s": 0.09582860395970474,
+      "loaded": {
+        "touchdowns": [
+          116,
+          103,
+          2,
+          153,
+          84
+        ],
+        "contact_fraction": [
+          0.484,
+          0.491,
+          0.004,
+          0.355,
+          0.478
+        ]
+      }
+    },
+    {
+      "episode": 14,
+      "command": [
+        0.12992919728415042,
+        -0.15550518404775981,
+        0.09425267105736418
+      ],
+      "tip_friction": 0.3629805105121548,
+      "effort_scale": 1.1289792274523227,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": -0.03296852910127336,
+      "task_speed_m_s": 0.16942235672761036,
+      "loaded": {
+        "touchdowns": [
+          150,
+          103,
+          7,
+          154,
+          96
+        ],
+        "contact_fraction": [
+          0.469,
+          0.493,
+          0.018,
+          0.318,
+          0.468
+        ]
+      }
+    },
+    {
+      "episode": 15,
+      "command": [
+        0.058199064807312344,
+        0.0591897830200655,
+        0.08409357305496762
+      ],
+      "tip_friction": 0.7730724475746473,
+      "effort_scale": 1.0189337326373025,
+      "survival_seconds": 20.0,
+      "fell": false,
+      "forbidden_contact_substeps": 0,
+      "forward_distance": 0.8082926901725528,
+      "task_speed_m_s": 0.07061435280968963,
+      "loaded": {
+        "touchdowns": [
+          91,
+          200,
+          0,
+          115,
+          64
+        ],
+        "contact_fraction": [
+          0.527,
+          0.541,
+          0.001,
+          0.421,
+          0.51
+        ]
+      }
+    }
+  ]
+}
