@@ -1,0 +1,41 @@
+\documentclass[conference,letterpaper]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,graphicx,booktabs,mathtools}
+\usepackage{newtxtext,newtxmath,microtype}
+\usepackage{capt-of,xcolor}
+\usepackage[numbers,sort&compress]{natbib}
+\definecolor{sea}{HTML}{00656A}
+\usepackage[colorlinks,allcolors=sea,bookmarksnumbered,pdftitle={Differentiable World Models for Fingertip Locomotion with a WUJI Robotic Hand},pdfauthor={Mitshell Ramos}]{hyperref}
+\setlength{\bibsep}{1.5pt}
+\renewcommand{\bibfont}{\footnotesize}
+\setlength{\emergencystretch}{1em}
+\newcommand{\R}{\mathbb R}
+\newcommand{\E}{\mathbb E}
+\newcommand{\ind}{\mathbf 1}
+\newcommand{\norm}[1]{\lVert #1\rVert}
+\newcommand{\clip}{\operatorname{clip}}
+\newcommand{\sg}{\operatorname{sg}}
+\newcommand{\diag}{\operatorname{diag}}
+\newcommand{\wideplot}[3]{\begin{figure*}[t]\centering\includegraphics[width=#2\textwidth]{figures/#1.pdf}\caption{#3}\label{fig:#1}\end{figure*}}
+\makeatletter\let\tabinput\@@input\makeatother
+\newcommand{\rtab}[4]{\begin{table}[t]\caption{#3}\label{tab:#1}\centering\footnotesize\renewcommand{\arraystretch}{1.12}\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}#2@{}}\toprule #4\\\midrule\tabinput tables/#1.tex \bottomrule\end{tabular*}\end{table}}
+\title{Differentiable World Models for Fingertip\\Locomotion with a WUJI Robotic Hand}
+\author{\IEEEauthorblockN{Mitshell Ramos}\IEEEauthorblockA{\small\upshape\textsc{Technical Report v0}}}
+\IEEEaftertitletext{\begin{minipage}{\textwidth}\centering
+\includegraphics[width=.98\linewidth]{figures/overview.pdf}
+\captionof{figure}{A simulated hand travels 81.63 cm while almost completely unloading its middle finger. Top, tracking-camera renders from the fixed-command CPU replay of PPO checkpoint 2099. Distances project the root onto the initial heading. (a) The dashed line integrates a 5 cm/s command. (b) Each strip marks samples with normal force at least 0.15 N. Percentages cover all 20 s. The middle tip clears the threshold only at the first recorded sample. Colors identify visual parts, independent of load.}\label{fig:overview}
+\end{minipage}\vspace{1.1em}}
+\begin{document}
+\maketitle
+\pagestyle{plain}\thispagestyle{plain}
+\input{sections/intro}
+\input{sections/platform}
+\input{sections/method}
+\input{sections/protocol}
+\input{sections/results}
+\input{sections/discussion}
+\bibliographystyle{unsrtnat}
+\bibliography{references}
+\input{sections/appendix}
+\end{document}

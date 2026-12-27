@@ -1,17 +1,15 @@
-# WUJI Hand DWM
+# WUJI Hand · Fingertip locomotion
 
-**Learning fingertip locomotion with a differentiable world model.**
+**[Technical Report v0 (PDF)](report/v0/main.pdf)** · [LaTeX and figures](report/v0/) · [Evidence](docs/EVIDENCE.md) · [Quickstart](#quickstart) · [Documentation](docs/README.md)
 
-Can a robotic hand follow a velocity command while supporting itself on its fingertips? This project builds that task for a floating-base WUJI hand in MuJoCo. It uses PPO as a baseline and studies whether a learned dynamics model can provide useful control updates when the fingers unload, lift and touch down.
-
-[Results](#results) · [Method](#method) · [Quickstart](#quickstart) · [Technical evidence](docs/EVIDENCE.md) · [Documentation](docs/README.md)
+Can a robotic hand follow a velocity command while supporting itself on its fingertips? We study a floating-base WUJI hand in MuJoCo. PPO provides a locomotion baseline. A differentiable world model (DWM) lets us test how well learned dynamics predict changes in support.
 
 <p align="center">
-  <img src="docs/assets/overview/ppo-crawl-preview.webp" width="720" alt="The WUJI hand moves across a tiled floor using a PPO policy in MuJoCo simulation">
+  <a href="docs/assets/overview/ppo-crawl-2099.mp4"><img src="docs/assets/overview/ppo-crawl-preview.webp" width="680" alt="Six seconds of the PPO 2099 replay in MuJoCo with elapsed time and forward progress"></a>
   <br>
-  <em>PPO baseline in MuJoCo. Six-second excerpt from a 20-second evaluation.</em>
+  <em>PPO 2099 in MuJoCo · 81.63 cm in 20 s · 5 cm/s command</em>
   <br>
-  <a href="docs/assets/overview/ppo-crawl-2099.mp4">Watch the full rollout</a>
+  <a href="docs/assets/overview/ppo-crawl-2099.mp4">Full video (MP4)</a> · <a href="docs/assets/overview/ppo-crawl-2099-fixed.csv">50 Hz measurements</a> · <a href="report/v0/main.pdf">Read the report</a>
 </p>
 
 > **Research status.** The calibrated stance and PPO baseline are demonstrated in simulation. Robust locomotion learned with the DWM, sample-efficiency gains and hardware transfer remain open.
@@ -30,12 +28,24 @@ Can a robotic hand follow a velocity command while supporting itself on its fing
   <em>One deterministic PPO episode. The shaded intervals mark when each fingertip is loaded.</em>
 </p>
 
+### Where the model loses contact accuracy
+
+In one moving-state replay, the learned model predicts five loaded fingertips after eight controls. MuJoCo measures only two above 0.15 N. The same rollout misses the reversal of lateral velocity.
+
+<p align="center">
+  <a href="report/v0/figures/moving.pdf"><img src="docs/assets/overview/moving.png" width="860" alt="Predicted and simulated lateral and vertical velocities over 160 ms and final normal forces. Only index and little fingers are loaded in MuJoCo."></a>
+  <br>
+  <em>L4 pilot, frozen model evaluated against CPU MuJoCo. Finger order runs from thumb to little finger.</em>
+</p>
+
+[Trajectory data](report/v0/provenance/moving.csv) · [Gradient audit](docs/EVIDENCE.md#differentiable-world-model) · [Failure cases and DMO video](docs/EXPERIMENTS.md#exploratory-physical-gradient-run)
+
 ## Method
 
 The simulated hand has a floating base and 20 actuated joints. The policy observes joint angles, projected gravity, angular velocity, previous actions and the velocity command over eight time steps. It updates joint targets at **50 Hz**. MuJoCo advances four **5 ms** substeps per control. The task rewards command tracking and measures fingertip contact and load during evaluation. [Environment](docs/WUJI_ENVIRONMENT.md) · [PPO protocol](docs/CRAWL_PPO.md)
 
 <p align="center">
-  <img src="docs/assets/overview/stance-302r10-evidence.png" width="660" alt="MuJoCo side view of the hand and a plan view of the measured support polygon with labeled fingertips and center of mass">
+  <img src="docs/assets/overview/stance-302r10-evidence.png" width="660" alt="MuJoCo view of the hand and a plan view of the measured support polygon with labeled fingertips and center of mass">
   <br>
   <em>Calibrated 302r10 stance. The measured footprint locates the five support points and the center of mass.</em>
 </p>

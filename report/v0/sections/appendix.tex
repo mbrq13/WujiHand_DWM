@@ -1,0 +1,116 @@
+\appendices
+\section{Implementation and controller settings}\label{app:config}
+The implementation names below refer to the accompanying project snapshot. The provenance register maps measurements to files and scripts. It includes pending Warp and support-audit sources.
+
+\subsection{State and reset}
+In \texttt{models.StateLayout}, B0 packs the following scalar widths in order. The FIFO stores two targets for a one-step delay.
+\begin{center}\footnotesize
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lr@{}}
+\toprule
+Fields & Widths\\\midrule
+Configuration and velocity & $27+26$\\
+Target, filtered, FIFO, previous action & $20+20+40+20$\\
+Command, phase, complex EMA, memory & $3+1+10+5$\\
+Body sites, geometric tip flags, normals & $15+5+5$\\
+Palm, other, friction, gain, effort & $1+1+3$\\\midrule
+Total & 202\\\bottomrule
+\end{tabular*}
+\end{center}
+The raw crawl environment instead has the first 201 entries, then 20 torques and 392 observation entries (613 total). B0 repacks the leading 201 and appends effort scale. A full replay also needs the footprint anchor, history, step counter and simulator restoration data. For B0 the tip force head and controller are sufficient to propagate its approximation, not to reconstruct exact constraint impulses.
+
+Nominal hinge torque limits in N\,m are $(0.6,0.6,0.3,0.3)$ for the thumb and $(1,0.2,0.3,0.3)$ otherwise. Armature, damping and friction loss are 0.005 kg\,m$^2$, 0.05 N\,m\,s/rad and 0.01 N\,m. The nominal tip friction coefficient is 0.88. Priority is assigned to the tip to allow values below floor friction. Palm mass scale, CoM offset and gyro bias have degenerate ranges in the current presets. The adaptation preset allows module offsets up to $(10,10,15)$ mm along nominal $V$. These are simulation choices.
+
+\subsection{Stance reconstruction}
+The search uses two bounded solves of up to 55 evaluations per digit, followed by height correction from transformed mesh vertices. In addition to the geometric deficits in the text, the score penalizes rear offset below 25 mm, adjacent central spacing below 18 mm, rear width below 75 mm, lateral separation from the middle below 15 mm on either side, and length below 95 mm. The nominal joint reserve reference is 0.10 rad for central joints. A settled depth below $-0.5$ mm fails validation.
+
+Each replant starts from the saved settled state. The six requests are signed 6 mm displacements on either axis and two diagonal displacements $\pm(5,5)$ mm. Lift is checked after 0.7 s, including a measured height increase above 4 mm. At replant the measured relative shift dotted with the request must exceed $8\,10^{-6}$ m$^2$. In the historic 302r10 files the independent train and validation archives contain 5,007 and 1,082 valid transitions. They are excitation data, separate from both the gait demonstration and the fixed-command Jacobian set.
+
+\subsection{Optimizer settings}
+Crawl PPO takes five epochs of four shuffled minibatches, giving 20 Adam steps per rollout. Initial learning rate is 0.001. Mean latent KL above 0.02 divides the rate by 1.5 and KL below 0.005 multiplies by 1.5 within $[10^{-5},0.005]$. The joint gradient norm limit is one. The final actor layer starts with Gaussian weight standard deviation 0.001 and zero bias. PPO sets a unit pseudocount and second moment for normalization. B0 instead updates the initially empty actor statistics on collected frames before optimizing. The standalone 64-control interface test uses batch eight. The vector pilot changes the batch as described in the text.
+
+\section{Loss scales and surrogate derivatives}\label{app:loss}
+The group scales in \texttt{learners.WM\_LOSS\_SCALES} apply to component averages, so joint errors do not automatically receive twenty times the weight of a scalar.
+\begin{center}\footnotesize
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrr@{}}
+\toprule
+Group & Width & Scale\\\midrule
+Root position & 3 & 0.01 m\\
+Quaternion & 4 & 0.05\\
+Joint angles & 20 & 0.1 rad\\
+Base linear velocity & 3 & 0.1 m/s\\
+Base angular velocity & 3 & 1 rad/s\\
+Joint velocity & 20 & 1 rad/s\\
+Relative tip positions & 15 & 0.01 m\\
+Tip force & 5 & 1 N\\
+Tip / forbidden flags & 5 / 2 & BCE, unit\\\bottomrule
+\end{tabular*}
+\end{center}
+For the quaternion group use $\min_{\epsilon=\pm1}\norm{\hat Q-\epsilon Q}^2/4$ per sample. For flag label $y$ and probability $p$ clamped to $[10^{-6},1-10^{-6}]$, the loss is
+\begin{equation}
+ -w(y)[y\log p+(1-y)\log(1-p)] ,
+\end{equation}
+with $w=1$ for tips and $w=1+9y$ for forbidden flags. The B0 model produces the following termination approximation using predicted $g_V$ and palm probability $P_p$,
+\begin{align}
+ u_r&=(|g_{V,y}|+g_{V,z}\tan35^\circ)/0.03,\\
+ u_p&=(|g_{V,x}|-\sin30^\circ)/0.03,\\
+ 1-\hat d&=(1-P_p)(1-\sigma(u_r))(1-\sigma(u_p)).
+\end{align}
+The denominators are dimensionless gravity-component widths. The separate geometric palm ablation replaces only $P_p$ in this product.
+
+The historical auxiliary loss uses direction $d\in\R^{20}$ in filtered target space. With $\delta_\varepsilon$ the centered directional secant at a one-step successor, add
+\begin{equation}
+ \lambda_J\E_d\frac{\norm{\delta_\varepsilon\hat v(d)-\delta_\varepsilon v(d)}^2}
+ {3(0.05\,\mathrm{m\,s^{-1}\,rad^{-1}})^2}.
+\end{equation}
+This term differentiates through two model forward passes. The simulator label is constant. Its units and excitation differ from those of a raw action perturbation. Four weights are reported in Table~\ref{tab:jacobian}.
+
+\begin{table*}[!t]\centering
+\caption{Recorded simulator and model work. Each row is a separate accounting scope. Zero means no charge in that column of this ledger. Seconds are recorded segment training time for the first four rows, last logged wall time for the next two, and time since the post-initialization timer for Warp B0.}\label{tab:budget}
+\footnotesize\renewcommand{\arraystretch}{1.1}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrr@{}}
+\toprule
+Run & Collection & DMO forward & Verification & Periodic eval. & CPU screens & Imagined actor & Seconds\\\midrule
+\tabinput tables/budget.tex \bottomrule
+\end{tabular*}
+\end{table*}
+\section{Conditional control-variate calculation}
+Let $U=[PZ,(I-P)Z]$ and use the same innovations for all estimators. Center columns and response across calibration pairs. Divide columns by their calibration standard deviations over flattened pair and action axes, with a floor of $10^{-15}$. Stack the resulting rows into $A$ and centered responses into $y$. In standardized coordinates, with $K=A^\top A$ and $d$ columns,
+\begin{equation}
+ \tilde\beta=-(K+\lambda I)^{-1}A^\top y,\quad
+ \lambda=10^{-3}\max\{\mathrm{tr}(K)/d,10^{-20}\}.
+\end{equation}
+Rescale coefficients to original units. The scalar control uses $Z$ alone. Rotation uses a random orthogonal conjugation of $P$, permutation relabels its axes, and the coordinate control places its eigenvalues on the diagonal. Each cell has one realization of each comparison. The first nominal pilot omitted standardization. The extended run reuses seeds and is not an independent replication.
+
+For intuition assume $G$ is affine with local slope $u$, giving $Y=\epsilon\epsilon^\top u$. For an orthogonal projector $R$ of rank $r$, minimizing $\E\norm{Y-u+\beta RZ}^2$ gives
+\begin{equation}
+ \beta_R^*=\frac{r\,u^\top b+u^\top Rb}{r\,b^\top b+b^\top Rb}.
+\end{equation}
+Indeed, writing $A_\epsilon=\epsilon\epsilon^\top-I$, Gaussian fourth moments give $\E[A_\epsilon R A_\epsilon]=rI+R$. Substitute $Y-u=A_\epsilon u$ and $Z=-A_\epsilon b$. The ratio requires nonzero denominator. When $u$ is proportional to $b$, all nondegenerate blocks prefer the same coefficient. For soft $P$ the blocks interact and we solve the full two-column system.
+
+For $n$ held-out vectors let $V=\sum_j\widehat{\mathrm{var}}(g_j)$ with sample denominator $n-1$. An independent reference mean $\bar r$ from $m$ pairs has vector standard error $\sqrt{V_r^{\rm abs}/m}$. Here $V_r^{\rm abs}$ denotes its unnormalized trace. Subtracting $V/n+V_r^{\rm abs}/m$ from $\norm{\bar g-\bar r}^2$ estimates squared bias conditional on calibration. Negative estimates are possible. Our tables show the uncorrected distance and the ratio of traces to the 24-pair score. The conditional variance does not include repeated fitting of coefficients.
+
+\section{Interaction ledger and reproducibility}\label{app:cost}
+
+Table~\ref{tab:budget} counts simulator work by environment, even if parallel. The compiled continuation starts from 136. We difference cumulative collection, forward, verification and periodic evaluation counters against the initial checkpoint. CPU screening is the sum of the episode lengths in the 59 archived audit reports, including its starting screen. The PPO screens similarly use 38, 31 and 30 reports. Multiple deterministic copies consume controls but add no independent replication.
+
+The early DMO row excludes 3,000 controls of separate final evaluation. Four later common-weight PPO reports add 68,000. The three historical gradient reports add 235,560 controls. The CPU AR, CPU independent and L4 Warp training rows sum to 7,680. Their five separate frozen audits charge 9,516, 11,484, 11,856, 11,406 and 11,406 controls, respectively, for 55,668 diagnostic controls. The joint Warp scope is 63,348 controls or 253,392 substeps. The L4 row also generates 1,536 supervised model predictions distinct from its 1,536 actor transitions. At H8 the 24-pair estimator alone costs up to 384 simulator controls, 48 pairs cost 768 and 20 coordinate differences cost 320. Reference, calibration and validation branches are shared across methods where possible.
+
+The counts exclude this report's independent replay checks and do not certify total historical compute. Model pretraining, label acquisition, hardware initialization, duplicate logs and discarded work have different coverage. Neither GPU billing nor a universal transitions-per-second rate follows from this ledger. The accompanying README lists the exact checks, figure pipeline and evidence hashes.
+
+\section{Window dependence and paired uncertainty}\label{app:paired}
+For checkpoint 1041 we repeated model inference directly on the saved trajectories. Each of the 45 checkpoint--dataset--horizon combinations in Fig.~\ref{fig:prediction} reproduced the archived velocity errors, force errors, switch counts and contact scores within numerical tolerance. Sampling is with replacement within a split. At H32 the 256 draws represent only 36, 56 and 48 distinct start tuples on Warp motor, CPU motor and correlated CPU data. An error bar treating 256 draws as independent experiments would obscure this concentration.
+
+For each sampled window compute the model error minus persistence error in mm/s. Group all windows sharing an exploration root. Sample the observed number of roots with replacement, keeping all windows attached to each selected root, and recompute the pooled mean difference. We use 5,000 replicates per cell and generator seed 20261226. The table reports the middle 95\% of this resampling distribution at H8.
+\begin{center}\footnotesize
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+Dataset & Roots & Difference & Percentiles\\\midrule
+Warp motor & 9 & $-0.58$ & $[-6.37,2.87]$\\
+CPU motor & 7 & $-3.81$ & $[-10.17,0.95]$\\
+CPU correlated & 7 & $16.53$ & $[6.40,25.88]$\\\bottomrule
+\end{tabular*}
+\end{center}
+Negative differences favor the model. Both motor intervals include zero. The correlated result is less ambiguous within the saved roots. With only seven to nine clusters these are exploratory sensitivity intervals. They condition on data collection, the sampled windows and fixed weights, and do not quantify generalization across training seeds.
+
+\subsection{Continuation versus discovery}
+In separate CPU continuations from 136, reducing the actor learning rate from $2\,10^{-5}$ to $2\,10^{-6}$ yielded best valid changes of $+0.779$, $+1.162$ and $-0.720$ mm for seeds 43, 44 and 45. Each reduced-step arm used 3,200 collected and 6,400 imagined transitions. All three final distances fell below the common start. Selecting the best intermediate step therefore changes the conclusion one might draw from the final policy.

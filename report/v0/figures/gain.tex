@@ -1,0 +1,23 @@
+\documentclass[tikz,border=2pt]{standalone}
+\usepackage{newtxtext,newtxmath,pgfplots}
+\pgfplotsset{compat=1.18}
+\definecolor{sea}{HTML}{006E73}\definecolor{ink}{HTML}{193948}\definecolor{rust}{HTML}{BE4C1C}
+\begin{document}
+\begin{tikzpicture}
+\begin{axis}[width=8.8cm,height=5.25cm,font=\sffamily\footnotesize,axis line style={ink!60},axis on top=false,axis x line*=bottom,axis y line*=left,
+xtick={0,1,2},xticklabels={0,32,96},ymajorgrids,grid style={black!12},xmin=-.43,xmax=2.43,ymin=-1.1,ymax=6.2,
+ylabel={Paired gain ($\times10^{-3}$)},xlabel={Training controls per lane},
+legend style={at={(.5,1.02)},anchor=south,draw=none,legend columns=2,column sep=4pt,font=\sffamily\footnotesize},legend cell align=left,
+base/.style={only marks,mark size=2pt,thick,error bars/.cd,y dir=both,y explicit,/pgfplots/.cd}]
+\draw[ink!65] (axis cs:-.43,0)--(axis cs:2.43,0);
+\addplot[base,sea,mark=*,xshift=-13pt] table[x=x,y=gain,y error=se]{tables/score_equal_cost.dat};
+\addlegendentry{Simulator (48)}
+\addplot[base,blue!70!black,mark=square*,xshift=-4pt] table[x=x,y=gain,y error=se]{tables/support.dat};
+\addlegendentry{Hybrid support}
+\addplot[base,rust,mark=triangle*,xshift=5pt] table[x=x,y=gain,y error=se]{tables/dwm.dat};
+\addlegendentry{BPTT}
+\addplot[base,ink,mark=diamond*,xshift=14pt] table[x=x,y=gain,y error=se]{tables/imagined_support.dat};
+\addlegendentry{Model support}
+\end{axis}
+\end{tikzpicture}
+\end{document}

@@ -1,0 +1,80 @@
+\section{Problem formulation}
+\subsection{State, action and frames}
+Let $W$ denote the inertial frame with $+z$ up, $B$ the palm, and $V$ the command frame. Rotations map local vectors to $W$. A free joint plus twenty hinges gives
+\begin{align}
+ q&=(p,Q,j)\in\R^3\times S^3\times\R^{20},\\
+ \nu&=(v,\omega_B,\dot j)\in\R^{26},\qquad v=\dot p .
+\end{align}
+The scalar-first unit quaternion $Q$ represents $R_B$. Linear velocity is in $W$ and angular velocity is in $B$. Positions use meters, angles radians and time seconds throughout unless labeled otherwise. Joint and actuator ranges bound the target. The numerical contact solver allows compliant deviations of actual positions.
+
+At calibration, the horizontal projection from the palm to the mean distal-link origin of the four non-thumb fingers sets $x_V$. Vertical $z_V$ and $y_V=z_V\times x_V$ complete the triad. Freeze $R_o=R_B(0)^\top R_V(0)$ so $R_V(t)=R_B(t)R_o$. This frame tilts with the palm. For world site $s_i$ define
+\begin{align}
+ p_i^V &=R_V^\top(s_i-p),\\
+ u_i^V &=R_V^\top\!\left[\dot s_i-v-(R_B\omega_B)\times(s_i-p)\right].
+ \label{eq:rel}
+\end{align}
+The cross product removes velocity due to rigid rotation. Index $i=1,\ldots,5$ follows thumb, index, middle, ring and little (T,I,M,R,L). A site is a kinematic marker. A solver contact may lie elsewhere on the distal mesh.
+
+\wideplot{mechanics}{.99}{Calibrated 302r10 geometry. (a) MuJoCo visual meshes. (b) Projected hinge centers (open) and sites (filled) of all five chains in the reset command frame. The palm axis is projected into this plane. (c) World-plane convex hull of the sites and projected center of mass (cross). Disk area encodes normal force. Removing the thumb produces the dashed hull and leaves just 8.58 mm of minimum signed clearance.}
+
+Each decision sees a history of eight vectors
+\begin{equation}
+ h_t=[j_t-j^*,\ -R_B^\top e_z,\ \omega_B,\ a_{t-1},\ c]_t
+ \in\R^{49}.
+\end{equation}
+Here $j^*$ is the settled joint vector and $c=(c_x,c_y,c_\omega)$ commands planar velocity and yaw rate in $V$. The observation $o_t\in\R^{392}$ stacks each term oldest first, repeating the initial frame at reset. A Gaussian sample or deterministic output is clipped componentwise to $a_t\in[-3,3]^{20}$. Contact forces, oscillator state and randomization parameters are hidden. The actor therefore solves a partially observed problem. Write $X_t$ for simulator state augmented by servo memory, task memory, domain, clock and history. The target is
+\begin{equation}
+ J(\theta)=\E\!\left[\sum_{t=0}^{T-1}\gamma^t r_t\right],\qquad
+ T\le 1000,\quad\gamma=0.99 .
+\end{equation}
+The expectation covers resets, commands, domain and policy randomness. A measured episode return below omits discounting unless a horizon is given.
+
+\section{Robotic platform and simulation environment}
+\subsection{Three distinct physical configurations}
+The first-generation right-hand description \cite{hand} has four hinges per digit. Digits I--L flex about local $Y$ at joints 1, 3 and 4 and abduct about $-X$ at joint 2. The rotated thumb has a different second axis. We distinguish three uses of these assets.
+
+\emph{Stance study.} With the fixed-base MJCF converted to a free joint, MuJoCo infers the missing palm inertia. The mass is 468.05 g. Candidate 302r10 belongs to this study. The nominal file in the current tree subsequently changed to a manual pose.
+
+\emph{Crawl Base.} The builder imports the paired URDF palm inertia (217.9 g) and recomputes distal inertias by fusing the fixed tips. The result is 570 g. The manual pose supplies a seed, calibrated with the module for 800 substeps. The resulting reference and fixed actuator targets are distinct. Base removes the module. The anchor $p_i^*$ is the first reward's $p_i^V$ for each environment and survives subsequent resets.
+
+\emph{Adaptation preset.} An 80 g point-mass approximation near the palm center of mass (CoM) brings the total to 650 g. The published platform weighs 738 g before and 818 g after integration \cite{fingers}. A missing 168 g and unknown module placement preclude dynamic equivalence. No adaptation performance is claimed.
+
+\subsection{Control and contact dynamics}
+For control period $\Delta=0.02$ s, let $b_t$ be the accumulated target and $f_t$ the applied filtered target. With $\Pi$ projection onto the intersection of actuator and joint ranges,
+\begin{align}
+ b_t&=\Pi(b_{t-1}+0.06\tanh a_t),\\
+ f_t&=f_{t-1}+\alpha(b_{t-1}-f_{t-1}),\quad
+ \alpha=1-e^{-6\pi\Delta}.
+ \label{eq:servo}
+\end{align}
+The gain inside the exponential represents a 3 Hz filter. The one-control FIFO delays the new target. Its largest increment is $0.06\tanh 3=0.05970$ rad. Holding $f_t$ fixed, MuJoCo advances four $h=5$ ms Euler substeps with Newton constraint solves \cite{mj}. In generalized coordinates the force balance is
+\begin{equation}
+ M(q)\dot\nu+h_b(q,\nu)=S^\top\tau+\tau_p+J_c^\top\lambda_c .
+ \label{eq:dyn}
+\end{equation}
+$M$ is $26\times26$, $h_b$ collects gravity and velocity bias, $S$ selects 20 hinges, $\tau_p$ includes passive effects, and $J_c$ maps velocity to constraint space. The rows of $J_c$ include contact and other active constraints. Generalized forces have units N or N\,m. In a semi-implicit description, $\nu^+=\nu+h\dot\nu_{\rm eff}$ and $q^+=q\oplus h\nu^+$, where $\oplus$ integrates the quaternion on the rotation group. The effective acceleration includes MuJoCo's implicit damping treatment.
+
+The four position gains per digit in the crawl configuration are $(37.4,37.4,18.7,14.96)$ N\,m/rad per digit. The gain multiplier scales the position error before clipping. Actuator limits $(3,3,1.5,1)$ N\,m and the tighter joint effort bounds in Appendix~\ref{app:config} apply. These parameters do not identify motor current under load.
+
+Ground contacts use a three-dimensional frictional constraint with pyramidal cone approximation. The ideal conditions $F_n\ge0$, $\norm{F_\parallel}\le\mu F_n$ motivate this model. MuJoCo regularizes constraints and can permit penetration. We sum nonnegative contact-frame normals over ground contacts on each designated tip geometry to obtain $F_i$ in N. Other ground geometries are forbidden in evaluation. Palm contact terminates the episode. Other phalangeal contact incurs a penalty without necessarily ending it.
+
+\section{Stance optimization and contact mechanics}
+\subsection{Search and refinement}
+The search draws root poses and target footprints from eight families. For each finger with four-angle vector $z$, prior $z_0$, site map $s_i$ and world target $d_i$, bounded least squares minimizes
+\begin{equation}
+ 120^2\norm{s_i(z)-d_i}^2+0.04^2\norm{z-z_0}^2 .
+\end{equation}
+Coefficients scale meters and radians to numerical residuals. Two initializations compete on site error. The broad search reserves 0.015 rad from each limit and imposes additional distal flexion bounds. Pad mesh bottoms determine placement above the floor. The ranking adds squared positive geometric deficits in units of 10 mm and a squared aggregate central joint-reserve deficit in units of 0.20 rad. For example, the soft minimum for central forward reach is 75 mm. The score ranks candidates after feasibility checks. It gives no global optimality guarantee.
+
+For any support set $A$, take the convex hull of horizontal site projections, with unit outward facet normals $n_l$ and offsets $d_l$. For projected mass centroid $g$,
+\begin{equation}
+ g=\frac{\sum_b m_b x_{b,xy}}{\sum_b m_b},\qquad
+ m(A)=\min_l[-n_l^\top g-d_l].
+ \label{eq:hull}
+\end{equation}
+Here $x_b$ is the world CoM of body $b$. We also evaluate $\min_{i\in A}m(A\setminus\{i\})$. Positive margin is a quasistatic geometric test. Friction, actuator bounds, impulsive transfers and tipping momentum can still prevent a lift.
+
+After 4 s settling, 123 of 768 candidates survived. The search rejected 633 at inverse kinematics, two at initialization and ten at settling. Filters included final forces above 0.12 N, last-second minima above 0.08 N, margin above 12 mm and contact checks. A large polygon alone was insufficient. Candidate 528 had a 43.0 mm margin but only one successful digit. Candidate 302 had 30.8 mm and five. Local index refinement retained 23 of 36 proposals. The selected 302r10 reduced index joint-2 target from 0.480 to 0.400 rad, increasing upper reserve from 0.015 to 0.095 rad.
+
+\subsection{Individual release and return}
+Each probe requests 10 mm lift and tests small planar shifts with the other digits supporting the hand. At lift, the selected force must drop below 0.05 N, the other four exceed 0.08 N, and the four-site margin remain positive. Replant requires restored forces, admissible contacts and a directional shift (Appendix~\ref{app:config}). We report success if any tested displacement works. These are local interventions under controlled targets, separate from gait discovery.

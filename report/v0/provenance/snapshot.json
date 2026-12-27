@@ -1,0 +1,18 @@
+{
+  "head": "406355f2a7a822654735c61ffea44b345d316125",
+  "stance": "0e5ef1e6e971bbd1ceb28150b886fccd2a72883f",
+  "early_dwm": "e687e3ae3fd6fa58f9669f5e771eee6b275f2bb4",
+  "pending_outside_report": [
+    " M cloud/modal_app.py",
+    " M docs/CRAWL_DWM.md",
+    "?? cloud/crawl_warp.py",
+    "?? crawl-base-43-analysis.tar.gz",
+    "?? crawl-yaw-pilot-analysis.tar.gz",
+    "?? docs/CRAWL_WARP.md",
+    "?? docs/assets/crawl_dwm/warp/",
+    "?? ppo_analysis_f30_f60.tar.gz",
+    "?? src/wuji_dwm/crawl_warp.py",
+    "?? src/wuji_dwm/support_audit.py",
+    "?? tests/test_support_audit.py"
+  ]
+}

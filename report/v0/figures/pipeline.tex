@@ -1,0 +1,28 @@
+\documentclass[tikz,border=2pt]{standalone}
+\usepackage{newtxtext,newtxmath}
+\usetikzlibrary{arrows.meta,positioning}
+\definecolor{sea}{HTML}{006E73}\definecolor{ink}{HTML}{193948}\definecolor{rust}{HTML}{B84419}
+\begin{document}
+\begin{tikzpicture}[x=1cm,y=1cm,font=\sffamily\small,text=ink,>=Stealth,
+box/.style={align=center,draw=ink!70,minimum height=1.04cm,text width=3.2cm,inner sep=2pt},
+arr/.style={->,draw=ink,semithick},mod/.style={box,draw=sea,fill=sea!6}]
+\node[box] (task) at (1.6,1.6) {\textbf{Command and domain}\\$c_V,\ \mu,\ s_K,\ s_\tau$};
+\node[box] (sim) at (1.6,0) {\textbf{MuJoCo / Warp}\\4 steps per control};
+\node[box] (log) at (6,0) {\textbf{Transition storage}\\state, action, history};
+\node[box] (ppo) at (10.55,1.6) {\textbf{PPO}\\GAE and clipped ratio};
+\node[mod] (fit) at (10.55,0) {\textbf{Fit dynamics}\\4-step replay windows};
+\node[mod] (dwm) at (15.1,0) {\textbf{B0 actor}\\8-step imagination};
+\node[box] (pol) at (15.1,1.6) {\textbf{Policy checkpoint}\\actor and statistics};
+\node[box] (ev) at (6,1.6) {\textbf{CPU evaluation}\\progress, load, falls};
+\node[box,draw=rust] (frozen) at (15.1,-1.7) {\textbf{Frozen diagnostics}\\score, FD, sensitivity};
+\node[box,draw=rust] (br) at (6,-1.7) {\textbf{Restored branches}\\paired simulator starts};
+\node[box,draw=rust] (cmp) at (10.55,-1.7) {\textbf{Compare directions}\\variance, cosine, gain};
+\draw[arr] (task)--(sim);\draw[arr] (sim)--(log);\draw[arr] (log)--(fit);\draw[arr] (fit)--(dwm);
+\draw[arr] (log.east)--++(.45,0)|-(ppo.west);
+\draw[arr] (ppo)--(pol);\draw[arr] (dwm)--(pol);
+\draw[arr] (pol.north)--++(0,.46)-| (ev.north);
+\draw[arr] (log)--(br);\draw[arr] (br)--(cmp);\draw[arr] (frozen)--(cmp);
+\draw[arr] (dwm)--(frozen);
+\draw[arr,dashed,sea] (pol.east)--++(.45,0)--++(0,1.51)-|node[pos=.25,above]{Collect with current actor and exploration} (-.63,0)--(sim.west);
+\end{tikzpicture}
+\end{document}

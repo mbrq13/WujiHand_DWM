@@ -1,0 +1,74 @@
+\subsection{Load-sensitive gradient estimation}
+\label{sec:cv}
+The current Warp study asks a different question from DMO. Freeze the actor, both normalizers, model and starting snapshot. Let $\mu_a\in\R^{20}$ be the clipped first mean. Define $G(a)$ as the discounted simulator return when only the first input is changed and all subsequent actions use frozen feedback. Clipping occurs again inside the environment. For $\epsilon\sim\mathcal N(0,I_{20})$, $\sigma_a=0.1$,
+\begin{align}
+ J_\sigma(\mu_a)&=\E G(\mu_a+\sigma_a\epsilon),\\
+ Y&=\epsilon\,\frac{G(\mu_a+\sigma_a\epsilon)-G(\mu_a-\sigma_a\epsilon)}
+ {2\sigma_a}.
+ \label{eq:score}
+\end{align}
+Differentiating the Gaussian density and using symmetry gives $\E Y=\nabla_{\mu_a}J_\sigma$ under local score integrability. The simulator may switch modes. Replacing $G$ by $\hat G$ instead targets a smoothed model return. A central difference at the mean or direct BPTT need not target either expectation.
+
+Let $b$ be the B0 first-action backward vector at the mean. For any such fixed vector,
+\begin{equation}
+ Z=b-\epsilon(\epsilon^\top b),\qquad \E[Z\mid b]=0 .
+\end{equation}
+This linear control only needs the identity covariance of $\epsilon$. In particular, biased contact derivatives can spoil correlation with $Y$ without changing the zero mean. To partition the correction, define a normalized force vector $l_k$ and centering matrix $C_5$,
+\begin{align}
+ l_k&=\frac{\hat F_k}{0.01\,\mathrm N+\mathbf 1^\top\hat F_k},\quad
+ C_5=I_5-\mathbf1\mathbf1^\top/5,\\
+ D&=\partial_{a_0}\!\left[\frac1{H-1}\sum_{k=2}^H C_5 l_k\right],\\
+ P&=D^\top(DD^\top+0.01 I_5)^{-1}D,\\
+ g&=Y+\beta_1PZ+\beta_2(I_{20}-P)Z .
+ \label{eq:control}
+\end{align}
+The force denominator avoids division by zero. The second 0.01 regularizes squared sensitivities in normalized action coordinates. The $5\times20$ matrix $D$ has rank at most four. Averaging after the delay saves backward passes but can cancel opposing transfers. The $20\times20$ filter $P$ shrinks singular directions and is generally non-idempotent. For coefficients and a filter fixed independently of the estimation draws, $\E g=\E Y$. Conditioning on whether a draw preserves contact would break this argument. The study tests a first-action vector, short of a complete policy gradient with covariance across time.
+
+\section{Experimental setup}
+\subsection{Protocol boundaries and budgets}
+All results are simulated. Physical or simulator controls refer to actual MuJoCo or Warp execution, including counterfactual branches. One standard control per environment is four physics steps. An imagined transition is one model step. We do not pool results across the following protocols.
+
+\emph{Crawl PPO.} The Original, Base and Y0 runs each use seed 43 and 4,096 Warp environments on H100. Each update collects 24 controls per environment (98,304 total). Base is a later pilot with a distinct source history from Original. Y0 sets the yaw reward to zero and retains yaw commands. The preset calls for 8,000 updates before payload adaptation, but these runs terminate at 3,624, 3,000 and 2,743 updates, respectively. A checkpoint index generally follows zero-based training iteration. The audit labeled 0 can denote an initial snapshot.
+
+At reset, independently sample $c_x\sim U[0,0.16]$, $c_y\sim U[-0.16,0.16]$ in m/s and $c_\omega\sim U[-0.45,0.45]$ in rad/s. Resample friction $\mu\in[0.30,1.30]$, gain $s_K\in[0.78,1.22]$ and effort $s_\tau\in[1,1.5]$ uniformly per environment. The command stays fixed until reset. At $k$ controls per environment, Base uses
+\begin{align}
+ w_\omega&=0.5\,\ind[k\ge18000],\\
+ w_L&=6.25\,10^{-\clip((k-18000)/36000,0,1)} .
+\end{align}
+Policies are scored with common final weights on CPU. For each selected and final Base/Y0 actor, seed 34043 initializes a fixed nominal 20 s run at $c=(0.05,0,0)$ and a stream of 16 randomized episodes. The selected snapshots come from periodic CPU screening for valid progress. Replaying the selected task is descriptive and subject to selection bias.
+
+\emph{Historical models.} We distinguish the early H100 imagined run \texttt{bbaeeab5}, the pretrained H16 DMO experiment \texttt{23ec2403} (both seed 42), and the later compiled H8 DMO continuation (seed 43). The latter supplies checkpoints 136, 384 and 1041 for analysis. Comparisons of replay models use identical split-1 windows per horizon and dataset, seed 1729 and 256 draws each. A separate fixed-command identification set comprises 1,102 valid transitions from 24 episodes of at most 64 controls starting at seed 9000. These models precede the present crawl physics.
+
+\emph{Standalone B0.} Each 32-control block per lane uses two Adam model steps at $2\,10^{-4}$ and one actor step at $10^{-5}$, global gradient norm limit 1. The last 16 blocks form the replay ring. The collection perturbation evolves as
+\begin{equation}
+ n_t=\rho n_{t-1}+0.35\sqrt{1-\rho^2}\,\epsilon_t .
+\end{equation}
+Noise starts at zero and is cleared on reset. The coefficient 0.35 is the stationary standard deviation before clipping. The CPU Warp pilots use eight lanes, batch 32, $\rho=0.85$ or 0. The L4 run uses 64 lanes, batch 64, $\rho=0.85$. All three use seed 43 and three blocks. The updated model weights are frozen during each actor step. Initial, first-block and third-block snapshots correspond to 0, 32 and 96 controls per lane.
+
+\subsection{Evaluation metrics}
+For initial horizontal unit heading $e_0$ and $N$ observed controls, report
+\begin{align}
+ d_\parallel&=e_0^\top(p_N-p_0),\\
+ \bar v_c&=N^{-1}\sum_{t=1}^N(v^V_{t,xy})^\top\hat c_t,\\
+ D_i&=N^{-1}\sum_{t=1}^N L_{it},\quad
+ B_i=\sum_{t=1}^N L_{it}(1-L_{i,t-1}).
+\end{align}
+$d_\parallel$ measures net progress in meters. $\bar v_c$ measures speed along the rotating command direction. The loaded-participation test requires $D_i\ge0.05$ and $B_i\ge3$ for every digit. The stricter fixed-duration convention divides by 1,000 after an early fall. All four pilot evaluations reach full duration. Threshold crossings need no clearance. A separate excursion test requires at least three unloaded samples between loaded endpoints, a peak at least 1 mm above the higher endpoint, and horizontal world-site displacement at least 2 mm. These are local diagnostics, not validated labels for propulsion.
+
+For open-loop replay, execute the logged action sequence in the model. At horizon $H$ compare terminal velocity against a persistence baseline,
+\begin{equation}
+ E_H=\frac1n\sum_b\norm{\hat v_{b,H}-v_{b,H}},\quad
+ E_H^0=\frac1n\sum_b\norm{v_{b,0}-v_{b,H}}.
+\end{equation}
+Both are mean Euclidean errors in m/s. A switch window contains a change in any geometric tip flag. Force RMSE pools squared normal errors over digits and windows. Contact Brier score averages $(P_i-C_i)^2$.
+
+\subsection{Three derivative tests}
+\emph{Filtered target.} For $J_H^f=\partial v_H/\partial f_0\in\R^{3\times20}$, perturb the FIFO tail by $\pm\varepsilon/\alpha$ along each coordinate. Equation~(\ref{eq:servo}) makes the filtered perturbation $\pm\varepsilon$ rad. Compare flattened Jacobians by cosine. Eight windows per geometric switch stratum and horizon use sampler seed 42 and $\varepsilon=0.001$. The historical auxiliary preservation mask also thresholds forces at 0.5 N due to a contiguous feature slice. We report the unmasked stratum means.
+
+\emph{Open-loop first action.} Hold subsequent actions fixed on correlated CPU windows sampled with seed 713. For scalar return or terminal velocity $U$ use
+\begin{equation}
+ \mathcal D_i U=\frac{U(a_0+\varepsilon e_i)-U(a_0-\varepsilon e_i)}{2\varepsilon}.
+\end{equation}
+The archived sweep uses 0.001, 0.01 and 0.05 action units. The primary 0.01 comparison retains coordinates only if both branches match the center's loaded-tip and forbidden flags, forbidden substep counts and termination outcome. The strata include liftoff, touchdown, transfer, forbidden contact, fall and stable starts. They can overlap. Cosines use the common finite coordinates within each window and omit undefined zero norms.
+
+\emph{Closed-loop first action.} For (\ref{eq:score}), use six zero controls on the nominal domain and optionally twelve more controls with actor outputs plus independent noise of standard deviation 0.35. Restore controller, history, domain and solver warm start before each branch. Use 24 pairs for calibration, 24 disjoint pairs for estimation and 96 independent pairs for reference. Nominal and moving probes use seeds 1741 and 1841. Compare H2, H4 and H8 on CPU AR snapshots and H8 on CPU independent-noise and L4 snapshots. A normalized shift of length 0.03 along each estimated mean is tested against its unshifted counterpart on eight fresh matched innovations. We call the average discounted return difference the \emph{gain}. It measures an input perturbation, with no retraining.

@@ -1,6 +1,6 @@
 # Technical evidence
 
-[Project overview](../README.md) · [Documentation index](README.md)
+[Technical Report v0](../report/v0/main.pdf) · [Project overview](../README.md) · [Documentation index](README.md)
 
 These results come from MuJoCo simulation. The nominal stance, PPO evaluation and world-model audits use different protocols. Each section states the conditions and available artifacts.
 
@@ -8,7 +8,7 @@ These results come from MuJoCo simulation. The nominal stance, PPO evaluation an
 
 The nominal 302r10 posture was selected by testing support geometry, joint-limit reserve and local fingertip motion. With fixed targets, the base drifted **0.173 mm in 20 s**. The five-tip support polygon had a center-of-mass margin of **30.3 mm**. The minimum margin across four-contact subsets was **8.6 mm**. Each finger passed an individual unloading and replanting probe. These probes establish local reachability while the hand is supported.
 
-[Stance study](STANCE_OPTIMIZATION.md#refinamiento-definitivo-302r10) · [Measured footprint (JSON)](assets/overview/stance-302r10.json) · [Nominal pose file](../configs/env/nominal_stance.json) · [CPU validation script](../scripts/validate_nominal_stance.py)
+[Stance study](STANCE_OPTIMIZATION.md#refinamiento-definitivo-302r10) · [Measured footprint (JSON)](assets/overview/stance-302r10.json) · [Historical 302r10 pose](../report/v0/provenance/stance_config.json) · [CPU reconstruction](../report/v0/scripts/stance.sh)
 
 ## PPO baseline
 
@@ -50,6 +50,15 @@ Regenerate both figures from the data checked into this repository:
 ```bash
 uv run --frozen --extra viz python scripts/plot_project_evidence.py --output outputs/paper-figures
 ```
+
+The [PPO poses](assets/overview/ppo-crawl-2099-poses.csv) and [nominal DMO poses](assets/overview/dmo-nominal-poses.csv) contain simulation time and 27 generalized positions at 25 Hz. To render the movies without policy weights, prepare the WUJI assets, install SciPy, Pillow and the project dependencies in the project environment, and provide EGL, DejaVu Sans and FFmpeg with libx264.
+
+```bash
+bash report/v0/scripts/run gallery.py
+bash report/v0/scripts/run gallery.py --dmo
+```
+
+The camera follows the hand. Lighting, floor and material colors change only the visualization. Each video frame shows the second endpoint of a pair of 50 Hz controls. The DMO counter accumulates controls with any forbidden substep. The PPO readout projects root displacement onto the initial heading.
 
 ### Evaluation commands
 

@@ -1,0 +1,5 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/../../.."
+export PYTHONPATH=src:scripts:outputs/repositories/mjlab_research/src OMP_NUM_THREADS=1 MUJOCO_GL=egl
+.venv/bin/python report/v0/scripts/"$@"

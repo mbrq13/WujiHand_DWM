@@ -1,5 +1,7 @@
 # Documentation
 
+[Technical Report v0 (PDF)](../report/v0/main.pdf) · [Figures, LaTeX and reproduction](../report/v0/) · [Evidence register](../report/v0/provenance/)
+
 The [crawl DWM review and standalone baseline](CRAWL_DWM.md) cover the 2026-12-14 audit, experiments and proposed estimator.
 
 The [2026-12-12 research audit](RESEARCH_AUDIT_20261212.md) records earlier

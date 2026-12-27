@@ -1,0 +1,26 @@
+\documentclass[tikz,border=2pt]{standalone}
+\usepackage{newtxtext,newtxmath}
+\usetikzlibrary{arrows.meta}
+\definecolor{sea}{HTML}{006E73}\definecolor{ink}{HTML}{193948}\definecolor{rust}{HTML}{B84419}
+\begin{document}
+\begin{tikzpicture}[font=\sffamily\small,text=ink,>=Stealth,
+box/.style={align=center,draw=ink!70,minimum height=1.12cm,text width=3.35cm,inner sep=2pt},
+arr/.style={->,draw=ink,semithick},adj/.style={->,draw=rust,dashed,thick},mod/.style={box,fill=sea!6,draw=sea}]
+\node[mod] (a) at (0,0) {\textbf{Actor $\pi_\theta$}\\392 inputs, 20 actions};
+\node[box] (c) at (4.45,0) {\textbf{Servo memory}\\target, FIFO, filter};
+\node[box] (x) at (8.9,0) {\textbf{Normalized input}\\80 features + 20 errors};
+\node[mod] (m) at (13.35,0) {\textbf{Frozen MLP $f_\psi$}\\512 / 512 / 256};
+\node[box] (v) at (13.35,-2) {\textbf{Velocity and contact}\\26 increments, 12 outputs};
+\node[box] (q) at (8.9,-2) {\textbf{Pose and fingertip FK}\\integration, site JVP};
+\node[box] (s) at (4.45,-2) {\textbf{Next state and history}\\phase, loads, commands};
+\node[box] (r) at (0,-2) {\textbf{Discounted return}\\reward and survival};
+\foreach \i/\j in {a/c,c/x,x/m,m/v,v/q,q/s,s/r}\draw[arr] (\i)--(\j);
+\foreach \i/\j in {c/a,x/c,m/x}\draw[adj] ([yshift=7pt]\i.west)--([yshift=7pt]\j.east);
+\foreach \i/\j in {r/s,s/q,q/v}\draw[adj] ([yshift=-7pt]\i.east)--([yshift=-7pt]\j.west);
+\draw[adj] ([xshift=14pt]v.north)--([xshift=14pt]m.south);
+\draw[arr] (s.south)--++(0,-.53)-|node[pos=.25,below]{Feedback at $t+1$} (-2.17,0)--(a.west);
+\draw[arr] (c.south)--(s.north);
+\node[above=3pt] at (8.9,.56){\textbf{State $x_t$} enters before normalization};
+\draw[adj] (7.25,-3.1)--(8.6,-3.1) node[right,text=rust]{Reverse pass to $\theta$ through each unrolled step};
+\end{tikzpicture}
+\end{document}

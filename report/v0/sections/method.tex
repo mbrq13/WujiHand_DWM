@@ -1,0 +1,107 @@
+\section{Methodology}
+\subsection{Command tracking and gait reward}
+The following is the implemented crawl reward in \texttt{env.py}, \texttt{mjlab\_env.py} and \texttt{reward.py}. We distinguish the tracking and gait terms inspired by \cite{fingers} from local choices of kernel, thresholding, sampling and integration. Write $v^V=R_V^\top v$, $\omega^V=R_o^\top\omega_B$, $s=\norm{c_{xy}}$ and $\hat c=c_{xy}/\max(s,10^{-6})$. Use successor quantities for motion. With SI inputs, the numerical reward rates are
+\begin{align}
+ R_{\rm tr}&=e^{-\norm{v^V_{xy}-c_{xy}}^2/0.10^2}
+  +w_\omega e^{-(\omega_z^V-c_\omega)^2/0.225^2},\\
+ R_{\rm fp}&=-30\sum_i (p_i^V-p_i^*)^\top A(p_i^V-p_i^*),
+ \quad A=\diag(0.25,1,1).
+\end{align}
+With $A=\diag(0.25,1,1)$, a longitudinal shift costs one quarter of a lateral shift of equal length. This regularizes shape relative to the palm and allows the whole structure to tilt. Let $[x]_+=\max(0,x)$, $L_i=\ind[F_i\ge0.15\,\mathrm N]$ and $b_i^{\rm sw}=(1-L_i)\ind[s\ge0.02]$. The common phase and complex per-digit memory obey
+\begin{align}
+ f_{\rm gait}&=1+2.5\,\clip((s-0.02)/0.14,0,1),\\
+ \phi'&=(\phi+2\pi f_{\rm gait}\Delta)\bmod 2\pi,\\
+ z_i'&=(15z_i+u^V_{i,z}e^{-\mathrm i\phi'})/16 .
+\end{align}
+Frequency is in Hz and $z_i$ in m/s. Phase wrap clears the previous contact memory before admitting the current load. Thus $m_i'=\max\{L_i,m_i\ind[\text{no wrap}]\}$. A command change resets phase, memory and the exponential average. Set $w_i=\clip((|z_i'|-0.005)/0.010,0,1)$. Then
+\begin{align}
+ R_{\rm lift}&=0.015 w_L\sum_i b_i^{\rm sw}m_i'w_i^2(3-2w_i),\\
+ R_{\rm dir}&=-0.5\sum_i b_i^{\rm sw}[-(u^V_{i,xy})^\top\hat c]_+ .
+\end{align}
+The detector measures amplitude at the command frequency without prescribing phase offsets between digits. Direction penalizes backward swing even without prior load. With $\delta a=a_t-a_{t-1}$ and $\ddot j_\Delta=(\dot j_{t+1}-\dot j_t)/\Delta$,
+\begin{align}
+ R_{\rm reg}={}&-2(v_z^V)^2-0.05\norm{\omega^V_{xy}}^2-0.01\norm{\delta a}^2 \notag\\
+ &-2.5\,10^{-5}\norm{\tau}^2-2.5\,10^{-7}\norm{\ddot j_\Delta}^2-I_o,\\
+ r_t={}&\Delta(R_{\rm tr}+R_{\rm fp}+R_{\rm lift}+R_{\rm dir}+R_{\rm reg}).
+ \label{eq:reward}
+\end{align}
+$I_o$ flags a ground contact outside tips and palm at the control endpoint. Coefficients absorb units, so $r_t$ is a scalar score. The palm penalty has zero weight in Base. With $g_V=-R_V^\top e_z$, termination occurs on palm contact, nonfinite pose, $|g_{V,y}|>-g_{V,z}\tan35^\circ$ or $|g_{V,x}|>\sin30^\circ$. Time limits are separate. The audit also checks substeps. Legacy runs can include height termination, extra regularizers, finite-difference tip velocities and progress shaping.
+
+\subsection{Simulator-based PPO}
+The crawl actor uses ELU hidden layers of widths 512, 256 and 128. Its 20 outputs are the means of a diagonal Gaussian over latent actions $\tilde a$. Learned log deviations start at $-0.7$ and are clamped to $[-5,2]$. Training saves the likelihood before clipping. The deterministic actor clips the mean and the controller alone applies $\tanh$. The separate ELU critic (256, 128, 64) maps 430 inputs to one value. It receives history plus root pose and twist (13), applied hinge torques (20) and normals (5).
+
+Let $d_t$ denote a fall and $l_t$ a timeout. Denote by $V_t^+$ the old value on the actual successor before reset. For $\lambda=0.95$, the backward recursion is
+\begin{align}
+ \delta_t&=r_t+\gamma(1-d_t)V_t^+-V_t,\\
+ A_t&=\delta_t+\gamma\lambda(1-d_t)(1-l_t)A_{t+1}.
+\end{align}
+The last residual advantage beyond the batch is zero. Timeout bootstraps the value but breaks the trace. Define $\hat A$ by global batch standardization and $\rho_t=\pi_\theta(\tilde a_t|o_t)/\pi_{\rm old}(\tilde a_t|o_t)$. The loss is
+\begin{align}
+ \ell_t&=\min\{\rho_t\hat A_t,\clip(\rho_t,0.8,1.2)\hat A_t\},\\
+ \mathcal L&=\E_{\rm batch}\!\left[-\ell_t+
+ \tfrac12(V_\eta-(V_t+A_t))^2-0.005\,\mathcal H\right].
+\end{align}
+$\mathcal H=\sum_k(\log\sigma_k+\tfrac12\log(2\pi e))$ is latent entropy. The value target is detached. PPO updates running normalization after optimization. The first Base batch has Gaussian KL 0.01231 before and 0.11517 after this change. Consequently, a bound on likelihood ratios during optimization alone would miss a shift in the deployed policy.
+
+\wideplot{model}{.96}{One B0 imagination step. Blue-green boxes contain networks. Solid arrows carry values. Dashed arrows trace the main reverse path through the fixed dynamics and analytic operations. Servo memory bypasses the network, and feedback advances both state and observation. The action alters future targets immediately but cannot change the first filtered target. The model is trained separately with recorded actions.}
+
+\subsection{Generalized-coordinate world model}
+\label{sec:dwm}
+The standalone crawl model uses $x\in\R^{202}$ plus history and a footprint anchor. Its 100-dimensional input concatenates normalized physical features and the effective servo error
+\begin{align}
+ \chi={}&[p_z,-R_B^\top e_z,R_B^\top v,\omega_B,j,\dot j,\notag\\
+ &\hspace{6mm}p_{1:5}^{B},C_{1:5},F_{1:5},C_p,C_o,\mu,s_K,s_\tau],\\
+ \xi={}&[\mathcal N_x(\chi),\mathcal N_a(f_t-j_t)] .
+\end{align}
+$\chi$ has 50 kinematic entries, 15 body-relative site coordinates, 12 contact and force entries, and three domain scalars (friction, gain and effort). $C$ flags geometry. Separate online normalizers center, divide by $\sqrt{\mathrm{var}+10^{-6}}$ and clip to $\pm10$. Horizontal translation and global yaw are absent. The command acts through the policy and task memory.
+
+Three linear--LayerNorm--GELU blocks (512, 512, 256) feed 38 linear outputs. The first 26 give increments $(d_v,d_\omega,d_j)$ after scaling by 0.05 m/s for linear velocity and 0.5 rad/s for angular and joint speeds. A sigmoid maps seven logits to tip, palm and other contact probabilities. Five softplus outputs give nonnegative normal forces. These auxiliary predictions condition the next step. Force balance in (\ref{eq:dyn}) is not explicitly enforced by the neural transition.
+
+Set $v_B=R_B^\top v$ and $\kappa=5/8$. With $\mathcal Q$ the unit quaternion of a rotation vector,
+\begin{align}
+ p'&=p+\Delta R_B(v_B+\kappa d_v),\\
+ Q'&=\mathrm{unit}\{\mathcal Q(\Delta R_B(\omega_B+\kappa d_\omega))\otimes Q\},\\
+ j'&=\Pi[j+\Delta(\dot j+\kappa d_j)],\\
+ \nu'&=[R_B(v_B+d_v),\ \omega_B+d_\omega,\ \dot j+d_j].
+ \label{eq:integrate}
+\end{align}
+Translation uses the current basis. The world angular increment multiplies on the left. For four equally spaced semi-implicit steps under constant acceleration, averaging fractions $1/4,2/4,3/4,4/4$ gives $\kappa$. This approximation cannot locate an impact within a control. Joint clipping leaves the predicted velocity unchanged.
+
+Differentiable forward kinematics $k_i(j')$ gives the body-relative sites. The Jacobian--vector product $R_o^\top Dk_i(j')\dot j'$ implements (\ref{eq:rel}). Controller state, command, history, phase and memory evolve analytically. The effort penalty uses a clipped gain times position error. For predicted contact probability $P_i$ and force $\hat F_i$, B0 uses the straight-through quantity
+\begin{align}
+ L_i^s&=P_i\,\sigma((\hat F_i-0.15)/0.03),\\
+ \tilde L_i&=L_i^s+\sg\big(\ind[P_i\ge0.5]\ind[\hat F_i\ge0.15]-L_i^s\big).
+\end{align}
+Here $\sigma$ is logistic and $\sg$ stops the derivative. The forward gate has an extra geometry condition relative to simulator load. Its backward rule is a surrogate derivative.
+
+\subsection{Identification on replay}
+For a sequence of $K=4$ recorded actions, initialize from the first logged state and feed predictions back without teacher forcing. Let $E_{g,k}$ denote component-mean squared error of group $g$ at step $k$ and $s_g$ its scale (Appendix~\ref{app:loss}). With binary cross-entropy $\mathcal B$ averaged over the indicated flags,
+\begin{equation}
+ \mathcal L_{\rm WM}=\frac1K\sum_{k=1}^K
+ \left[\sum_g E_{g,k}/s_g^2+\mathcal B_{\rm tip,k}+\mathcal B_{\rm bad,k}\right].
+\end{equation}
+Forbidden positives receive tenfold weight. B0 uses unit group weights. Historical models also used nonuniform weights, optional mesh gaps, and directional supervision. Each fit updates feature statistics on sampled states and excludes windows crossing a reset.
+
+\subsection{Actor optimization through time}
+For replay starts, the deterministic policy and frozen model generate a closed loop. Write $r_t$ for the analytic score on the imagined successor. Define $W_0=1$ and
+\begin{align}
+ W_{t+1}&=\gamma W_t(1-\hat d_t),\\
+ \hat J_H&=\E_{\rm starts}\sum_{t=0}^{H-1}W_t r_t,\qquad H=8.
+\end{align}
+Survival is a product of complementary soft fall probabilities (Appendix~\ref{app:loss}). B0 ignores timeout in imagination and uses no terminal value. At 5 cm/s, the nominal oscillator period is 651 ms. The 160 ms actor horizon covers about a quarter cycle.
+
+To expose backpropagation through time (BPTT), augment the state with history and $W_t$. Write $F$ for the augmented transition and $l=W r$ for the composed stage score, including successor effects. For state $y$, $a=\pi_\theta(o(y))$, and terminal adjoint $\lambda_H=0$,
+\begin{align}
+ g_t&=l_a+F_a^\top\lambda_{t+1},\\
+ \lambda_t&=l_y+F_y^\top\lambda_{t+1}+o_y^\top\pi_o^\top g_t,\\
+ \nabla_\theta\hat J_H&=\E\sum_{t<H}(\partial_\theta\pi_\theta)^\top g_t .
+\end{align}
+Subscripts denote partial derivatives holding the other input fixed. $g_t\in\R^{20}$ has units of return per action unit. This is the executed backward computation under the stated surrogate rules. A small state error puts no general bound on $F_a^\top\lambda$. A history shift can also propagate a gradient even when current physical velocity is insensitive to the action.
+
+\subsection{Hybrid optimization}\label{sec:hybrid}
+The older DMO path follows the principle of \cite{dmo}. Let $x_s'$ and $r_s$ come from a simulator branch and $\hat x'$ from the model at the same input. For analytic reward $\hat r$ evaluated with the swapped successor, the implementation uses
+\begin{align}
+ x_\times'&=\sg(x_s')+\hat x'-\sg(\hat x'),\\
+ r_\times&=\sg(r_s)+\hat r-\sg(\hat r).
+\end{align}
+These have simulator values and surrogate derivatives. Historical actor--critic variants add a weighted $\gamma^H V(x_H)$ for surviving branches. The simulator pays for every forward step. Local acceptance tests can spend additional controls comparing the current and candidate policies. Neither these tests nor an imagined critic participate in B0.

@@ -90,9 +90,9 @@ def plot_stance():
         1, 2, figsize=(8.2, 3.55), gridspec_kw={"width_ratios": [1, 1.1]}
     )
     fig.subplots_adjust(left=0.06, right=0.96, bottom=0.19, top=0.86, wspace=0.30)
-    render = plt.imread(ASSETS / "stance" / "nominal_side.png")
-    scene.imshow(render[90:530, 125:680])
-    scene.set_title("A   MuJoCo side view", loc="left", fontweight="bold", pad=9)
+    render = plt.imread(SOURCE / "stance-302r10-render.png")
+    scene.imshow(render[:, 95:-95])
+    scene.set_title("A   MuJoCo · 302r10 at reset", loc="left", fontweight="bold", pad=9)
     scene.set_axis_off()
 
     plan.fill(*tips[hull].T, color="#e4f0ee", ec=TEAL, lw=1.2)

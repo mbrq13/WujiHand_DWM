@@ -18,6 +18,7 @@ wandb/
 *.mp4
 !docs/assets/experiments/*.mp4
 !docs/assets/overview/ppo-crawl-2099.mp4
+!docs/assets/overview/dmo-nominal.mp4
 *.avi
 *.npy
 *.npz
